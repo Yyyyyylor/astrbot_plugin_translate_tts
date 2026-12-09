@@ -10,13 +10,13 @@ Translate TTS 只改写“原有 AstrBot 链路已经决定送入 TTS”的文�
 
 | 组件 | 支持基线 | 当前证据 |
 | --- | --- | --- |
-| AstrBot | `>=4.27.5,<4.30`，核对 4.27.5、4.28.1、4.28.2、4.29.1、4.29.4 | 固定源码探针使用模拟 HTTP 和 TTS，离线执行 4.29.4 的装饰阶段、Context 和 OpenAI 兼容适配器 |
+| AstrBot | 未发布源码支持 `>=4.27.5,<4.31`，核对 4.27.5、4.28.1、4.28.2、4.29.1、4.29.4、4.30.3 | 固定源码探针使用模拟 HTTP 和 TTS，离线验证 4.30.3 的装饰阶段、会话配置、Context 和 OpenAI 兼容适配器 |
 | 平台 | `qq_official` | 本机配置快照中只有一个已启用的 `qq_official` 平台；尚未验证真实 QQ 送达和播放 |
 | 回答模式 | 非流式 | 已做单元测试；流式结果会主动透传 |
 | `astrbot_plugin_proactive_chat` | 仅 v1.2.5；参考 commit `d1203524f29be248a4975bac1f7586e9557434ee` | 本机磁盘源码全部匹配固定指纹；当前没有可核验的已加载运行实例 |
 | `astrbot_plugin_proactive_chat` | 仅 v1.2.6；调研 commit `635fc18eeb84e3c7b58661425359244552286835` | 使用假翻译、TTS 和投递接口离线执行上游发送方法；真实送达与播放尚未验证 |
 | `astrbot_plugin_private_companion` | 仅 v6.6.2；调研 commit `2313fd12e1bd9b72f6db9aca17cde4359102341e` | 仅完成离线契约测试；已加载源码、平台送达与播放均未核验 |
-| LLM/TTS provider | AstrBot 已配置实例；Fish、ElevenLabs v3、MiniMax Speech 02/2.6、Gemini TTS 情感适配 | 已用假 transport 对真实 4.27.5、4.28.2 和 4.29.1 provider 序列化离线验证；尚未真实合成和试听 |
+| LLM/TTS provider | AstrBot 已配置实例；Fish、ElevenLabs v3、MiniMax Speech 02/2.6、白名单内的 Gemini TTS 型号（含 `gemini-3.8-flash-tts`）支持情感适配 | 最新离线探针使用模拟 transport 和 SDK 客户端核对 4.30.3 provider 参数；尚未真实合成和试听 |
 
 精确运行状态、源码探针和真实环境验收清单见[兼容性与诊断](docs/compatibility.md)。
 
@@ -25,6 +25,8 @@ v1.4.1 新增 Proactive Chat v1.2.6 适配，同时保留 v1.2.5 支持。
 v1.4.2 支持 AstrBot 4.28.1/4.28.2，最低版本仍为 4.27.5；普通链路诊断会报告当前加载的 AstrBot 版本。
 
 v1.5.1 支持 AstrBot 4.29.4，保留 4.27.5 最低要求和已有主动消息适配。开启情感后，LLM 若用单个代码围栏包裹有效的翻译 JSON，插件现在能解析译文并交给 TTS。真实宿主与平台联调尚未进行。
+
+AstrBot 4.30.3 适配目前包含在未发布源码中。普通回复适配器在 4.30 上按会话生效配置判断插件是否启用，在旧版本上沿用原有会话门禁。
 
 原始本机检查是 2026-09-06 的离线快照：未发现 AstrBot/Python/uvicorn 后端进程，Translate TTS 也尚未安装到实际插件目录。因此，它不能证明运行时包装已启用，更不能证明 QQ、模型或 TTS 的实际行为。
 
@@ -121,7 +123,7 @@ Fish 免费开发档应在适合当前账户时把 Fish provider 配置为官方
 | `fishaudio_tts_api` | `s2.1-pro-free`、`s2.1-pro`、`s2-pro`、`s1` | S2/S2.1 默认生成受约束的精细化自然语言表演指令，S1 使用固定文档标签；每个受控片段最多 3 个指令；S2 方括号、S1 圆括号 |
 | `elevenlabs_tts_api` | 仅 `eleven_v3` | 白名单 v3 audio tag |
 | `minimax_tts_api` | `speech-02-hd/turbo`、`speech-2.6-hd/turbo` | 调用副本的 `voice_setting.emotion` |
-| `gemini_tts` | Gemini 2.5 Flash/Pro Preview TTS、3.1 Flash TTS Preview | 调用副本的语气指令与明确 transcript |
+| `gemini_tts` | Gemini 2.5 Flash/Pro Preview TTS、3.1 Flash TTS Preview、`gemini-3.8-flash-tts` | 调用副本的语气指令与明确 transcript |
 | 其他类型/型号 | 仅翻译 | 不发送、也不宣称情感控制 |
 
 Fish 路径会在同一次翻译调用中返回 `fish_cues` 和可选 `fish_segments`。S2/S2.1 会根据措辞、标点、强度、角色态度和对话潜台词生成精细表演指令，例如将强烈、尖锐的质问表达为 `[very angry, high voice]`，而不只使用宽泛的 `[angry]`。分段可实现句内转场和短语级 emphasis，但所有分段正文必须逐字拼回纯译文。S2 指令会经过英文字符、长度、去重和最多三个指令的校验；S1 仍只接受 [Fish 情感控制官方参考](https://docs.fish.audio/developer-guide/core-features/emotions)中的固定标签，并自动拒绝仅 S2 支持的 `emphasis` 与 `clear throat`。笑声、叹气、喘气、耳语和喊叫等动作仅在原文明示时选择，并会保留对应的主要情绪语境。

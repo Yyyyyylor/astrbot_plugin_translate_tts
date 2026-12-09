@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import unittest
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import ClassVar
+from unittest.mock import Mock, patch
 
-from translate_tts.compat.astrbot_4_27 import NormalPipelineAdapter
+from translate_tts.compat.astrbot_4_27 import PLUGIN_NAME, NormalPipelineAdapter
 from translate_tts.config import TranslationSettings
 from translate_tts.scope import current_translation_scope
 
@@ -62,6 +63,15 @@ class Context:
     async def get_using_tts_provider_async(self, umo=None):
         self.getter_calls.append(umo)
         return self.provider
+
+
+class ConfigContext(Context):
+    def __init__(self, provider):
+        super().__init__(provider)
+        self.read_config = Mock(return_value={})
+
+    def get_config(self, umo=None):
+        return self.read_config(umo=umo)
 
 
 class Stage:
@@ -245,6 +255,16 @@ class NormalPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.translation.calls, [])
         self.assertEqual(len(SessionPlugins.calls), 1)
 
+    async def test_non_boolean_legacy_enablement_is_passthrough(self):
+        SessionPlugins.enabled = "false"
+        event = Event([Plain("原文")])
+        await self.run_stage(event)
+        self.assertEqual(
+            SessionPlugins.calls, [(event.unified_msg_origin, PLUGIN_NAME)]
+        )
+        self.assertEqual(self.translation.calls, [])
+        self.assertEqual(self.provider.calls, ["原文"])
+
     async def test_streaming_results_are_passthrough(self):
         for content_type in ("streaming", "stream-finish"):
             with self.subTest(content_type=content_type):
@@ -377,6 +397,172 @@ class NormalPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.adapter.status.state, "signature_compatible_unverified")
         self.adapter.close()
         self.assertEqual(self.adapter.status.state, "closed")
+
+
+class EffectiveConfigPipelineTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.provider = Provider()
+        self.context = ConfigContext(self.provider)
+        self.translation = Translation()
+        self.logger = Mock()
+        plugin = SimpleNamespace(context=self.context, settings=TranslationSettings())
+        self.adapter = NormalPipelineAdapter(
+            plugin, self.translation, logger=self.logger
+        )
+        self.addCleanup(self.adapter.close)
+
+    def install(self, **kwargs):
+        self.adapter.install(
+            stage_class=Stage,
+            context_class=ConfigContext,
+            plain_type=Plain,
+            record_type=Record,
+            streaming_result="streaming",
+            streaming_finish="stream-finish",
+            **kwargs,
+        )
+
+    async def run_stage(self, *, plugins_name=None):
+        self.provider.calls.clear()
+        self.translation.calls.clear()
+        self.context.read_config.reset_mock()
+        self.logger.warning.reset_mock()
+        event = Event([Plain("原文")], umo="qq:friend:42", plugins_name=plugins_name)
+        async for _ in Stage(self.context).process(event):
+            pass
+        return event
+
+    async def test_session_config_enablement_and_event_filters(self):
+        self.install()
+        for config, plugins_name, translated in (
+            ({}, None, True),
+            ({}, ["*"], True),
+            ({}, [PLUGIN_NAME], True),
+            ({}, ["another_plugin", "*", PLUGIN_NAME], True),
+            ({"disabled_plugins": [PLUGIN_NAME]}, None, False),
+            ({"disabled_plugins": [PLUGIN_NAME]}, ["*"], False),
+            ({"plugin_set": ["another_plugin"]}, None, False),
+            ({"plugin_set": []}, None, False),
+            ({"plugin_set": [PLUGIN_NAME]}, None, True),
+            (MappingProxyType({"plugin_set": ("another_plugin", "*")}), None, True),
+        ):
+            with self.subTest(config=config, plugins_name=plugins_name):
+                self.context.read_config.return_value = config
+                event = await self.run_stage(plugins_name=plugins_name)
+                self.context.read_config.assert_called_once_with(
+                    umo=event.unified_msg_origin
+                )
+                self.assertEqual(
+                    self.provider.calls, ["訳:原文" if translated else "原文"]
+                )
+                self.logger.warning.assert_not_called()
+
+        for plugins_name in ([], ["another_plugin"], ["another_plugin", "*"], ("*",)):
+            with self.subTest(plugins_name=plugins_name):
+                await self.run_stage(plugins_name=plugins_name)
+                self.context.read_config.assert_not_called()
+                self.assertEqual(self.provider.calls, ["原文"])
+
+    async def test_malformed_event_plugin_lists_fail_closed(self):
+        self.install()
+        for plugins_name in (
+            42,
+            PLUGIN_NAME,
+            PLUGIN_NAME.encode(),
+            bytearray(PLUGIN_NAME.encode()),
+            {PLUGIN_NAME: True},
+            [PLUGIN_NAME, None],
+        ):
+            with self.subTest(plugins_name=plugins_name):
+                await self.run_stage(plugins_name=plugins_name)
+                self.context.read_config.assert_not_called()
+                self.assertEqual(self.translation.calls, [])
+                self.assertEqual(self.provider.calls, ["原文"])
+
+    async def test_session_config_read_failure_passes_through_with_safe_warning(self):
+        self.install()
+        self.context.read_config.side_effect = ValueError("private detail")
+        await self.run_stage()
+        self.assertEqual(self.translation.calls, [])
+        self.assertEqual(self.provider.calls, ["原文"])
+        self.logger.warning.assert_called_once()
+        self.assertEqual(self.logger.warning.call_args.args[-1], "ValueError")
+        self.assertNotIn("private detail", str(self.logger.warning.call_args))
+
+    async def test_malformed_session_config_passes_through_with_warning(self):
+        self.install()
+        invalid_configs = [None, "invalid"]
+        invalid_configs.extend(
+            {key: value}
+            for key in ("disabled_plugins", "plugin_set")
+            for value in (None, "*", b"*", bytearray(), memoryview(b""), {}, {"*"}, [1])
+        )
+        for config in invalid_configs:
+            with self.subTest(config=config):
+                self.context.read_config.return_value = config
+                await self.run_stage()
+                self.assertEqual(self.translation.calls, [])
+                self.assertEqual(self.provider.calls, ["原文"])
+                self.logger.warning.assert_called_once()
+
+    def test_install_rejects_invalid_effective_config_signatures_without_patching(self):
+        def wrong_parameter(self, session=None):
+            return {}
+
+        def positional_only(self, umo=None, /):
+            return {}
+
+        async def asynchronous(self, umo=None):
+            return {}
+
+        original_process = Stage.process
+        original_getter = ConfigContext.get_using_tts_provider_async
+        for invalid in (None, wrong_parameter, positional_only, asynchronous):
+            with (
+                self.subTest(get_config=invalid),
+                patch.object(ConfigContext, "get_config", invalid),
+                self.assertRaisesRegex(RuntimeError, "Context.get_config signature"),
+            ):
+                self.install()
+        with (
+            patch.object(self.context, "get_config", None),
+            self.assertRaisesRegex(RuntimeError, "plugin context has no callable"),
+        ):
+            self.install()
+        self.assertEqual(self.adapter.patches.records, ())
+        self.assertIs(Stage.process, original_process)
+        self.assertIs(ConfigContext.get_using_tts_provider_async, original_getter)
+
+    def test_install_rejects_invalid_legacy_session_checks(self):
+        def synchronous(umo, plugin_name):
+            return True
+
+        async def missing_parameter(umo):
+            return True
+
+        async def keyword_only(umo, *, plugin_name):
+            return True
+
+        async def extra_required(umo, plugin_name, required):
+            return True
+
+        for check, error in (
+            (None, "not async"),
+            (synchronous, "not async"),
+            (missing_parameter, "signature"),
+            (keyword_only, "signature"),
+            (extra_required, "signature"),
+        ):
+            with (
+                self.subTest(check=check),
+                self.assertRaisesRegex(RuntimeError, f"SessionPluginManager.*{error}"),
+            ):
+                self.install(
+                    session_plugin_manager=SimpleNamespace(
+                        is_plugin_enabled_for_session=check
+                    )
+                )
+            self.assertEqual(self.adapter.patches.records, ())
 
 
 if __name__ == "__main__":

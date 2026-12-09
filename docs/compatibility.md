@@ -14,7 +14,7 @@ This document separates runtime signature compatibility, pinned-source verificat
 
 | Path | Supported baseline | Required runtime surface | Unsupported/degraded behavior |
 | --- | --- | --- | --- |
-| Normal reply | AstrBot `>=4.27.5,<4.30`; inspected 4.27.5/4.28.1/4.28.2/4.29.1/4.29.4, non-streaming | Async-generator `ResultDecorateStage.process(self, event)` and async `Context.get_using_tts_provider_async(self, umo)` | Streaming replies pass through. Signature mismatch disables the normal adapter. |
+| Normal reply | AstrBot `>=4.27.5,<4.31`; inspected 4.27.5/4.28.1/4.28.2/4.29.1/4.29.4/4.30.3, non-streaming | Async-generator `ResultDecorateStage.process(self, event)`, async `Context.get_using_tts_provider_async(self, umo)`, and legacy `SessionPluginManager` or `Context.get_config(umo=...)` | Streaming replies pass through. Signature mismatch disables the normal adapter. |
 | Proactive reply v1.2.5 | `astrbot_plugin_proactive_chat` v1.2.5, reference commit `d1203524f29be248a4975bac1f7586e9557434ee` | Async bound `_send_proactive_message(session_id, text)`, synchronous bound `_get_session_config(session_id)`, and synchronous `Context.get_using_tts_provider(self, umo)` | Missing/inactive reports `not_installed`; unsupported versions or signature mismatches report `incompatible`. |
 | Proactive reply v1.2.6 | `astrbot_plugin_proactive_chat` v1.2.6, inspected commit `635fc18eeb84e3c7b58661425359244552286835` | Async bound `_send_proactive_message(session_id, text, event=None, initial_chain=None)` returning `bool`; the same synchronous config and TTS getter as v1.2.5 | Arguments and delivery result pass through; only the inspected versions are accepted. |
 | Private Companion proactive delivery | `astrbot_plugin_private_companion` v6.6.2, inspected commit `2313fd12e1bd9b72f6db9aca17cde4359102341e` | Async bound `_send_chain_components(umo, chain, *, apply_decorating_hooks=True)`, `_create_voice_record_component(target, spoken_text, *, defer_local_playback=False)`, and `_tts_generate_audio_path(tts_provider, text)` | Other versions or signature mismatches fail closed. Only existing TTS calls are translated; no new voice trigger is added. |
@@ -35,7 +35,15 @@ OpenAI, Azure, Edge, DashScope, VolcEngine, MiMo, GSVI, Genie, unknown types, an
 
 Fish S2/S2.1 accepts square-bracket natural-language directions and S1 accepts a fixed parenthesized vocabulary. The plugin permits S2's fine-grained control only after structural validation: directions must be concise English text without wrappers, are limited to 96 characters, are deduplicated, and are capped at the documented recommendation of three per controlled span. S1 continues to reject cues outside its fixed documented set.
 
-`metadata.yaml` declares `astrbot_version: ">=4.27.5,<4.30"`, only `qq_official`, and the project repository `https://github.com/Yyyyyylor/astrbot_plugin_translate_tts`.
+`metadata.yaml` declares `astrbot_version: ">=4.27.5,<4.31"`, only `qq_official`, and the project repository `https://github.com/Yyyyyylor/astrbot_plugin_translate_tts`.
+
+## AstrBot 4.30.3 compatibility
+
+The unreleased source supports official v4.30.3 commit `4942cf36c7f00f369486e58caff35780250d9b9f`. AstrBot 4.30 removed `SessionPluginManager`. The normal adapter uses `Context.get_config(umo=...)` when that exact module is missing, and retains the manager on older hosts. It applies `disabled_plugins` and `plugin_set` (defaults `[]` and `["*"]`) even when `event.plugins_name` is `None`. A read failure or malformed plugin list skips translation for that reply. The real decoration stage reads the same session's effective TTS switch. [Plugin filtering](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.3/astrbot/core/pipeline/waking_check/stage.py) · [Decoration stage](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.3/astrbot/core/pipeline/result_decorate/stage.py) · [Context](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.3/astrbot/core/star/context.py)
+
+- The pinned-source probe passed 18 scenarios, including session plugin filtering, session-specific TTS enablement, and reasoning handling for QQ Official, WebChat, and Lark. The real loader accepts the new metadata range, and the real OpenAI-compatible chat path processes a mock fenced-JSON translation and sends the translated text to fake TTS while preserving the original reply.
+- The four-provider probe passed offline: FishAudio's real WAV/MP3 request generation, MP3 bitrate, and copied headers; omission and preservation of MiniMax `speed`/`vol`/`pitch`; ElevenLabs v3 request serialization; and Gemini `gemini-3.8-flash-tts` emotion-prefix isolation by capturing SDK arguments with a fake client.
+- Validation used a separate Python 3.12 environment and disposable AstrBot runtime data. Both probes also passed against the official 4.27.5 and 4.29.4 source baselines. There was no deployed-host, live WebUI/platform, real LLM/TTS, QQ delivery, or audio playback/listening test.
 
 ## AstrBot 4.28 compatibility (v1.4.2)
 
@@ -120,17 +128,17 @@ The authoritative defaults are in `_conf_schema.json`; the complete operator-fac
 
 ## Read-only source and integration probes
 
-### AstrBot 4.27.5 / 4.28.1 / 4.28.2 / 4.29.1 / 4.29.4
+### AstrBot 4.27.5 / 4.28.1 / 4.28.2 / 4.29.1 / 4.29.4 / 4.30.3
 
 Run with AstrBot's embedded Python and a disposable writable runtime location:
 
 ```powershell
 $env:ASTRBOT_ROOT = 'C:\path\to\AstrBot'
 $env:ASTRBOT_PROBE_RUNTIME_ROOT = "$env:TEMP\translate-tts-probe"
-C:\path\to\AstrBot\backend\python\python.exe tests\real_4_27_integration.py
+C:\path\to\AstrBot\backend\python\python.exe -B tests\real_4_27_integration.py
 ```
 
-The legacy-named probe verifies fixed SHA-256 fingerprints for `ResultDecorateStage` and `Context`, validates the metadata range with the real plugin loader, and exercises voice-only/dual output, original-language fallback, disabled TTS, trigger probability, session plugin exclusion, streaming pass-through, and (on 4.28/4.29) per-message reasoning display. The 4.29.4 probe also covers translation through the real chat adapter using mock HTTP. It does not call a live model, synthesize audio, upload media, or send QQ messages. Do not use a live data directory for `ASTRBOT_PROBE_RUNTIME_ROOT`.
+The legacy-named probe verifies fixed SHA-256 fingerprints for `ResultDecorateStage` and `Context`, validates the metadata range with the real plugin loader, and exercises voice-only/dual output, original-language fallback, disabled TTS, trigger probability, session plugin exclusion, streaming pass-through, and (since 4.28) per-message reasoning handling. The 4.29.4 and 4.30.3 probes also cover translation through the real chat adapter using mock HTTP. They do not call a live model, synthesize audio, upload media, or send QQ messages. Use a disposable directory for `ASTRBOT_PROBE_RUNTIME_ROOT`.
 
 ### proactive-chat v1.2.5 reference source
 
@@ -151,7 +159,7 @@ Remove-Item Env:PROACTIVE_CHAT_ROOT -ErrorAction SilentlyContinue
 
 ## Automated test scope
 
-`tests/real_provider_parameter_probe.py` is an offline probe for AstrBot's embedded Python. With `PYTHONPATH` containing the AstrBot backend app directory and this package parent, it loads the real four provider classes and captures final Fish, Eleven, MiniMax, and Gemini request parameters through fake transports/SDK clients. It never contacts a provider or QQ.
+`tests/real_provider_parameter_probe.py` uses Python with AstrBot's dependencies. Set `PYTHONPATH` to include the AstrBot source directory (the checkout root or `backend/app`) and this package's parent, and set `ASTRBOT_ROOT` to a disposable runtime directory. The probe loads the four real provider classes and checks Fish, ElevenLabs, MiniMax, and Gemini request parameters offline through serialization and fake transports/SDK clients.
 
 From the package parent directory:
 

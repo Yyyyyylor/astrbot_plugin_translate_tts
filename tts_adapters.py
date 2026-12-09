@@ -25,6 +25,7 @@ GEMINI_TTS_MODELS = {
     "gemini-2.5-flash-preview-tts",
     "gemini-2.5-pro-preview-tts",
     "gemini-3.1-flash-preview-tts",
+    "gemini-3.8-flash-tts",
 }
 
 _FISH_S2 = {

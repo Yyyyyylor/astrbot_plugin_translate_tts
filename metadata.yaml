@@ -5,6 +5,6 @@ desc: Keep the original response text and synthesize a configurable target-langu
 version: 1.5.1
 author: Cheney
 repo: https://github.com/Yyyyyylor/astrbot_plugin_translate_tts
-astrbot_version: ">=4.27.5,<4.30"
+astrbot_version: ">=4.27.5,<4.31"
 support_platforms:
   - qq_official

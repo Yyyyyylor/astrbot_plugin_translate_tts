@@ -9,10 +9,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Add an opt-in preprocessing rule to omit parenthesized text from translation input while preserving the visible source and original-language fallback.
+- Add emotion-prefix support for Gemini `gemini-3.8-flash-tts`.
 
 ### Fixed
 
 - Recover from malformed emotion JSON by requesting a plain translation once from the same model within the original deadline. If recovery also fails, synthesize the original text.
+- Support AstrBot 4.30.3 by extending the host range to `>=4.27.5,<4.31` and using effective per-session plugin settings after the removal of `SessionPluginManager`. Older hosts retain the existing session check.
+
+### Validation
+
+- Passed 116 offline unit tests, Ruff, 18 scenarios against the official 4.30.3 decoration stage and Context (including fenced translation through the real OpenAI-compatible adapter with mock HTTP), and offline parameter checks for FishAudio, MiniMax, Gemini, and ElevenLabs v3.
+- The probes use fake transports/SDK clients or serialized request bodies. No real model requests, synthesis, platform delivery, or listening tests were run.
 
 ## [1.5.1] - 2026-11-05
 

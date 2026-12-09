@@ -1,4 +1,4 @@
-"""Targeted integration probe against pinned AstrBot 4.27/4.28/4.29 sources.
+"""Targeted integration probe against pinned AstrBot 4.27–4.30 sources.
 
 Run with AstrBot dependencies and ``ASTRBOT_ROOT`` pointing at its source.
 Runtime data is redirected to a disposable directory before importing AstrBot.
@@ -57,7 +57,7 @@ os.environ["ASTRBOT_ROOT"] = str(PROBE_RUNTIME_ROOT)
 sys.path[:0] = [str(PLUGIN_PARENT), str(ASTRBOT_APP)]
 
 import astrbot
-from astrbot.core.message.components import Plain, Record
+from astrbot.core.message.components import Json, Plain, Record
 from astrbot.core.message.message_event_result import ResultContentType
 from astrbot.core.pipeline.result_decorate.stage import (
     ResultDecorateStage,
@@ -66,7 +66,7 @@ from astrbot.core.provider.provider import TTSProvider
 from astrbot.core.star.context import Context
 from astrbot.core.star.star_manager import PluginManager
 
-from translate_tts.compat.astrbot_4_27 import install_astrbot_4_27_adapter
+from translate_tts.compat.astrbot_4_27 import PLUGIN_NAME, install_astrbot_4_27_adapter
 from translate_tts.config import TranslationSettings
 from translate_tts.diagnostics import DiagnosticRecorder
 from translate_tts.translation import TranslationService
@@ -106,10 +106,11 @@ class FakeResult:
 
 class FakeEvent:
     unified_msg_origin = "qq_official:FriendMessage:integration"
-    plugins_name: ClassVar[list[str]] = ["*"]
+    plugins_name: ClassVar[list[str] | None] = ["*"]
 
-    def __init__(self, result):
+    def __init__(self, result, *, platform="qq_official"):
         self.result = result
+        self.platform = platform
         self.extras = {}
 
     def get_result(self):
@@ -119,10 +120,13 @@ class FakeEvent:
         return False
 
     def get_platform_name(self):
-        return "qq_official"
+        return self.platform
 
     def get_extra(self, key):
         return self.extras.get(key)
+
+    def set_extra(self, key, value):
+        self.extras[key] = value
 
 
 class Logger:
@@ -186,7 +190,6 @@ async def probe_fenced_translation(stage, context, provider, adapter) -> None:
         context.provider_manager.inst_map = {"chat": chat}
         diagnostics = DiagnosticRecorder(Logger())
         adapter.service = TranslationService(context, diagnostics=diagnostics)
-        stage.ctx.astrbot_config["provider_tts_settings"]["enable"] = True
         provider.calls.clear()
         original = Plain("原文")
         event = FakeEvent(FakeResult([original]))
@@ -210,15 +213,17 @@ async def main() -> None:
         "4.28.2": "6FCD8891A37BE0A2318C44E4E5D64EEA4AEE443502449B327F16ADCB3689A376",
         "4.29.1": "24ACFF446A409640B592129BB047111EAC4D23B6C9383D96664EFBD0525231F6",
         "4.29.4": "24ACFF446A409640B592129BB047111EAC4D23B6C9383D96664EFBD0525231F6",
+        "4.30.3": "7918EFD5A86B9E5B77E3BEF066BF3B41EA6AD07EE86086E9DBA376507DA30C14",
     }
     assert astrbot.__version__ in stage_hashes, astrbot.__version__
+    uses_effective_config = astrbot.__version__ == "4.30.3"
     stage_path = Path(inspect.getsourcefile(ResultDecorateStage) or "")
     # Existing baselines fingerprint Windows checkout bytes. New baselines use
     # Git's LF content so a fresh checkout works on either operating system.
     stage_bytes = stage_path.read_bytes()
     context_path = Path(inspect.getsourcefile(Context) or "")
     context_bytes = context_path.read_bytes()
-    if astrbot.__version__ in {"4.29.1", "4.29.4"}:
+    if astrbot.__version__ not in {"4.27.5", "4.28.1", "4.28.2"}:
         stage_bytes = stage_bytes.replace(b"\r\n", b"\n")
         context_bytes = context_bytes.replace(b"\r\n", b"\n")
     stage_sha256 = hashlib.sha256(stage_bytes).hexdigest().upper()
@@ -227,6 +232,7 @@ async def main() -> None:
     context_hashes = {
         "4.29.1": "10F5F5DD40491564EE196854ABB5F6A4E4E6FC46A6C5E62E29935E2C53B6294F",
         "4.29.4": "314E7C1BD8E5BC86B6D15AD450866A2E7828CD4E51BB267670CB4642431FAC2D",
+        "4.30.3": "FF84E632D4113A72ACF6587882D55631999A5D3DC8AE355B7D886C13235FFA3D",
     }
     assert context_sha256 == context_hashes.get(
         astrbot.__version__,
@@ -244,6 +250,11 @@ async def main() -> None:
     assert not PluginManager._validate_astrbot_version_specifier(
         "<" + astrbot.__version__
     )[0]
+    if uses_effective_config:
+        previous_version_spec = ">=4.27.5,<4.30"
+        assert not PluginManager._validate_astrbot_version_specifier(
+            previous_version_spec
+        )[0]
     real_getter = Context.get_using_tts_provider_async
     assert tuple(inspect.signature(real_getter).parameters) == ("self", "umo")
     assert inspect.iscoroutinefunction(real_getter)
@@ -276,6 +287,19 @@ async def main() -> None:
             "t2i": False,
             "platform_settings": {"forward_threshold": 10_000},
         }
+        effective_config = config
+        if uses_effective_config:
+            effective_config = {
+                **config,
+                "provider_tts_settings": config["provider_tts_settings"].copy(),
+            }
+
+            def get_conf(umo):
+                assert umo == FakeEvent.unified_msg_origin
+                return effective_config
+
+            context.astrbot_config_mgr = SimpleNamespace(get_conf=get_conf)
+        tts_settings = effective_config["provider_tts_settings"]
         stage = ResultDecorateStage.__new__(ResultDecorateStage)
         stage.ctx = SimpleNamespace(
             astrbot_config=config,
@@ -291,6 +315,9 @@ async def main() -> None:
         stage.reply_with_quote = False
 
         scenarios = 0
+        if uses_effective_config:
+            # TTS should still run for the session with the profile switch off.
+            config["provider_tts_settings"]["enable"] = False
         for dual_output in (False, True):
             config["provider_tts_settings"]["dual_output"] = dual_output
             provider.calls.clear()
@@ -320,7 +347,10 @@ async def main() -> None:
             provider.calls.clear()
             translation.calls.clear()
             event = FakeEvent(FakeResult([Plain("原文")]))
-            config["provider_tts_settings"]["enable"] = mode != "disabled"
+            tts_settings["enable"] = mode != "disabled"
+            if uses_effective_config:
+                # Disabling TTS for the session wins even with the profile switch on.
+                config["provider_tts_settings"]["enable"] = mode == "disabled"
             stage.tts_trigger_probability = 0.0 if mode == "probability" else 1.0
             if mode == "session":
                 event.plugins_name = []
@@ -333,22 +363,69 @@ async def main() -> None:
             assert len(provider.calls) == (1 if mode == "session" else 0)
             scenarios += 1
 
-        if astrbot.__version__ != "4.27.5":
-            stage.show_reasoning = True
-            for enabled_reasoning in (False, True):
-                event = FakeEvent(FakeResult([Plain("原文")]))
-                event.extras = {
-                    "enable_reasoning": enabled_reasoning,
-                    "_llm_reasoning_content": "reasoning",
-                }
-                config["provider_tts_settings"]["enable"] = False
+        if uses_effective_config:
+            for disabled_plugins, plugin_set, translated in (
+                ([], ["*"], True),
+                ([PLUGIN_NAME], ["*"], False),
+                ([], ["other_plugin"], False),
+                ([], [PLUGIN_NAME], True),
+            ):
+                effective_config.update(
+                    disabled_plugins=disabled_plugins, plugin_set=plugin_set
+                )
+                provider.calls.clear()
+                translation.calls.clear()
+                original = Plain("原文")
+                event = FakeEvent(FakeResult([original]))
+                event.plugins_name = None
                 async for _ in stage.process(event):
                     pass
-                assert len(event.result.chain) == (2 if enabled_reasoning else 1)
+                assert provider.calls == ["訳:原文" if translated else "原文"]
+                assert bool(translation.calls) == translated
+                assert isinstance(event.result.chain[0], Record)
+                assert event.result.chain[1] is original
                 scenarios += 1
 
+        if astrbot.__version__ != "4.27.5":
+            stage.show_reasoning = True
+            tts_settings["enable"] = False
+            platforms = (
+                ("qq_official", "webchat", "lark")
+                if uses_effective_config
+                else ("qq_official",)
+            )
+            for platform in platforms:
+                for enabled_reasoning in (False, True):
+                    original = Plain("原文")
+                    event = FakeEvent(FakeResult([original]), platform=platform)
+                    event.extras = {
+                        "enable_reasoning": enabled_reasoning,
+                        "_llm_reasoning_content": "probe reasoning",
+                    }
+                    async for _ in stage.process(event):
+                        pass
+                    assert event.result.chain[-1] is original
+                    if platform == "webchat":
+                        assert event.result.chain == [original]
+                        assert event.get_extra("_webchat_pending_reasoning") == (
+                            "probe reasoning" if enabled_reasoning else None
+                        )
+                    elif enabled_reasoning:
+                        assert len(event.result.chain) == 2
+                        reasoning = event.result.chain[0]
+                        if platform == "lark":
+                            assert isinstance(reasoning, Json)
+                            assert reasoning.data["content"] == "probe reasoning"
+                        else:
+                            assert isinstance(reasoning, Plain)
+                            assert "probe reasoning" in reasoning.text
+                    else:
+                        assert event.result.chain == [original]
+                    scenarios += 1
+
         assert getter_calls
-        if astrbot.__version__ == "4.29.4":
+        if astrbot.__version__ in {"4.29.4", "4.30.3"}:
+            tts_settings["enable"] = True
             await probe_fenced_translation(stage, context, provider, adapter)
             scenarios += 1
         print(

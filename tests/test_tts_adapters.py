@@ -275,16 +275,27 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(provider.voice_setting["emotion"], "upstream")
 
     def test_gemini_instruction_isolated_and_model_gated(self):
-        provider = ProviderGeminiTTSAPI(
-            "gemini", "gemini_tts", "gemini-2.5-flash-preview-tts"
-        )
-        prepared = prepare_call(
-            resolve_provider(Context([provider]), provider, TranslationSettings()),
-            self.result("calm"),
-            TranslationSettings(),
-        )
-        self.assertIn("calm", prepared.provider.prefix)
-        self.assertEqual(prepared.text, "Transcript: 訳文")
+        settings = TranslationSettings()
+        for model in ("gemini-2.5-flash-preview-tts", "gemini-3.8-flash-tts"):
+            with self.subTest(model=model):
+                provider = ProviderGeminiTTSAPI("gemini", "gemini_tts", model)
+                resolution = resolve_provider(Context([provider]), provider, settings)
+                calm = prepare_call(resolution, self.result("calm"), settings)
+                happy = prepare_call(resolution, self.result("happy"), settings)
+                self.assertIn("calm", calm.provider.prefix)
+                self.assertIn("happy", happy.provider.prefix)
+                self.assertNotIn("calm", happy.provider.prefix)
+                self.assertNotIn("happy", calm.provider.prefix)
+                self.assertTrue(calm.provider.prefix.startswith("Existing style "))
+                self.assertEqual(calm.text, "Transcript: 訳文")
+                self.assertEqual(happy.text, "Transcript: 訳文")
+                self.assertEqual(provider.prefix, "Existing style")
+
+        provider = ProviderGeminiTTSAPI("gemini", "gemini_tts", "unlisted-tts")
+        resolution = resolve_provider(Context([provider]), provider, settings)
+        prepared = prepare_call(resolution, self.result("calm"), settings)
+        self.assertEqual((prepared.text, prepared.adapter), ("訳文", "plain"))
+        self.assertIs(prepared.provider, provider)
         self.assertEqual(provider.prefix, "Existing style")
 
     def test_emotion_off_still_selects_fish_free_without_marker(self):

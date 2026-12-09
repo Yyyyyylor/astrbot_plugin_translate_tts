@@ -1,4 +1,4 @@
-"""Shared AstrBot 4.27–4.29 normal ResultDecorateStage integration."""
+"""Shared AstrBot 4.27–4.30 normal ResultDecorateStage integration."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import functools
 import inspect
 import time
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import Any
 
 from ..diagnostics import exception_type_chain
@@ -19,9 +19,16 @@ from .status import CompatibilityStatus
 PLUGIN_NAME = "astrbot_plugin_translate_tts"
 
 
-def _has_signature(callable_: Any, parameter_names: tuple[str, ...]) -> bool:
+def _has_signature(
+    callable_: Any, parameter_names: tuple[str, ...], *, keyword: str | None = None
+) -> bool:
     try:
-        return tuple(inspect.signature(callable_).parameters) == parameter_names
+        parameters = inspect.signature(callable_).parameters
+        return tuple(parameters) == parameter_names and (
+            keyword is None
+            or parameters[keyword].kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
     except (TypeError, ValueError):
         return False
 
@@ -56,7 +63,7 @@ class NormalPipelineAdapter:
         *,
         stage_class: type,
         context_class: type,
-        session_plugin_manager: Any,
+        session_plugin_manager: Any | None = None,
         plain_type: type,
         record_type: type,
         streaming_result: Any,
@@ -75,6 +82,29 @@ class NormalPipelineAdapter:
             raise RuntimeError("ResultDecorateStage.process is not an async generator")
         if not inspect.iscoroutinefunction(getter):
             raise RuntimeError("Context TTS getter is not async")
+        if session_plugin_manager is None:
+            get_config = getattr(context_class, "get_config", None)
+            if (
+                not _has_signature(get_config, ("self", "umo"), keyword="umo")
+                or inspect.iscoroutinefunction(get_config)
+                or inspect.isasyncgenfunction(get_config)
+            ):
+                raise RuntimeError("unsupported Context.get_config signature")
+            context = getattr(self.plugin, "context", None)
+            if not callable(getattr(context, "get_config", None)):
+                raise RuntimeError("plugin context has no callable get_config")
+        else:
+            session_check = getattr(
+                session_plugin_manager, "is_plugin_enabled_for_session", None
+            )
+            if not inspect.iscoroutinefunction(session_check):
+                raise RuntimeError("SessionPluginManager session check is not async")
+            try:
+                inspect.signature(session_check).bind(None, None)
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    "unsupported SessionPluginManager session check signature"
+                ) from exc
 
         self.plain_type = plain_type
         self.record_type = record_type
@@ -148,19 +178,40 @@ class NormalPipelineAdapter:
         assert self.streaming_types is not None
         if getattr(result, "result_content_type", None) in self.streaming_types:
             return False
-        plugins_name = getattr(event, "plugins_name", None)
-        if (
-            plugins_name is not None
-            and plugins_name != ["*"]
-            and PLUGIN_NAME not in plugins_name
-        ):
-            return False
         try:
-            return await self.session_plugin_manager.is_plugin_enabled_for_session(
-                event.unified_msg_origin,
-                PLUGIN_NAME,
+            plugins_name = getattr(event, "plugins_name", None)
+            if plugins_name is not None:
+                if not isinstance(plugins_name, (list, tuple, set, frozenset)) or any(
+                    not isinstance(name, str) for name in plugins_name
+                ):
+                    return False
+                if plugins_name != ["*"] and PLUGIN_NAME not in plugins_name:
+                    return False
+
+            session_manager = self.session_plugin_manager
+            if session_manager is not None:
+                enabled = await session_manager.is_plugin_enabled_for_session(
+                    event.unified_msg_origin,
+                    PLUGIN_NAME,
+                )
+                return enabled is True
+
+            config = self.plugin.context.get_config(umo=event.unified_msg_origin)
+            if not isinstance(config, Mapping):
+                raise TypeError("effective config is not a mapping")
+            disabled_plugins = config.get("disabled_plugins", [])
+            plugin_set = config.get("plugin_set", ["*"])
+            for names in (disabled_plugins, plugin_set):
+                if (
+                    not isinstance(names, Sequence)
+                    or isinstance(names, (str, bytes, bytearray, memoryview))
+                    or any(not isinstance(name, str) for name in names)
+                ):
+                    raise TypeError("plugin config fields must be sequences of names")
+            return PLUGIN_NAME not in disabled_plugins and (
+                "*" in plugin_set or PLUGIN_NAME in plugin_set
             )
-        except Exception as exc:  # noqa: BLE001 - enablement storage must fail closed
+        except Exception as exc:  # noqa: BLE001 - enablement checks must fail closed
             self.logger.warning(
                 "Translate TTS session enablement check failed; passing through: %s",
                 type(exc).__name__,
@@ -335,13 +386,19 @@ def install_astrbot_4_27_adapter(
     *,
     adapter: NormalPipelineAdapter | None = None,
 ) -> NormalPipelineAdapter:
-    """Install the shared 4.27–4.29 surfaces; retain the legacy entry point."""
+    """Install the shared 4.27–4.30 surfaces; retain the legacy entry point."""
     from astrbot import __version__
     from astrbot.core.message.components import Plain, Record
     from astrbot.core.message.message_event_result import ResultContentType
     from astrbot.core.pipeline.result_decorate.stage import ResultDecorateStage
     from astrbot.core.star.context import Context
-    from astrbot.core.star.session_plugin_manager import SessionPluginManager
+
+    try:
+        from astrbot.core.star.session_plugin_manager import SessionPluginManager
+    except ModuleNotFoundError as exc:
+        if exc.name != "astrbot.core.star.session_plugin_manager":
+            raise
+        SessionPluginManager = None
 
     adapter = adapter or NormalPipelineAdapter(plugin, service, logger=logger)
     adapter.install(

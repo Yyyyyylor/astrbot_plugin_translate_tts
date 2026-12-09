@@ -10,13 +10,13 @@ The plugin does **not** add speech triggers, replace the chat response, mutate s
 
 | Component | Supported baseline | Current evidence |
 | --- | --- | --- |
-| AstrBot | `>=4.27.5,<4.30`; inspected 4.27.5, 4.28.1, 4.28.2, 4.29.1, and 4.29.4 | Pinned-source probe exercises the real 4.29.4 decoration stage, Context and OpenAI-compatible adapter with mock HTTP and TTS |
+| AstrBot | `>=4.27.5,<4.31` in unreleased source; inspected 4.27.5, 4.28.1, 4.28.2, 4.29.1, 4.29.4, and 4.30.3 | Pinned-source probes exercise the real decoration stage, effective session settings, Context and OpenAI-compatible adapter with mock HTTP and TTS on 4.30.3 |
 | Platform | `qq_official` | The local configuration snapshot contains one enabled `qq_official` platform; live QQ delivery and playback have not been tested |
 | Reply mode | Non-streaming | Unit tested; streaming results intentionally pass through |
 | `astrbot_plugin_proactive_chat` | Exactly v1.2.5; reference commit `d1203524f29be248a4975bac1f7586e9557434ee` | The local on-disk source matches all pinned fingerprints; no loaded runtime instance was available to inspect |
 | `astrbot_plugin_proactive_chat` | Exactly v1.2.6; inspected commit `635fc18eeb84e3c7b58661425359244552286835` | Upstream sender exercised offline with fake translation, TTS, and delivery; live delivery and playback remain unverified |
 | `astrbot_plugin_private_companion` | Exactly v6.6.2; inspected commit `2313fd12e1bd9b72f6db9aca17cde4359102341e` | Offline contract tests only; loaded source, platform delivery, and playback remain unverified |
-| LLM/TTS providers | Configured AstrBot instances; emotion adapters for Fish, ElevenLabs v3, MiniMax Speech 02/2.6, and Gemini TTS | Real 4.27.5, 4.28.2, and 4.29.1 provider serialization tested offline with fake transports; real synthesis and listening remain untested |
+| LLM/TTS providers | Configured AstrBot instances; emotion adapters for Fish, ElevenLabs v3, MiniMax Speech 02/2.6, and allowlisted Gemini TTS models, including `gemini-3.8-flash-tts` | Latest offline probe checks 4.30.3 provider parameters with fake transports/SDK clients; real synthesis and listening remain untested |
 
 See [Compatibility and diagnostics](docs/compatibility.md) for exact runtime states, source probes, and the live acceptance checklist.
 
@@ -25,6 +25,8 @@ Proactive Chat v1.2.6 compatibility is included in v1.4.1, retaining v1.2.5 supp
 AstrBot 4.28.1/4.28.2 compatibility is included in v1.4.2; the minimum remains 4.27.5. The normal adapter reports the loaded AstrBot version in its diagnostics.
 
 v1.5.1 supports AstrBot 4.29.4 and retains the 4.27.5 minimum and existing proactive adapters. It also fixes original-language fallback when the LLM wraps an otherwise valid emotion-enabled translation in a single JSON code fence. Live host and platform integration remain unverified.
+
+AstrBot 4.30.3 support is currently in the unreleased source. The normal adapter follows AstrBot's effective per-session plugin configuration on 4.30 while retaining the legacy session check on older hosts.
 
 The original local inspection is an offline snapshot from 2026-09-06. No AstrBot/Python/uvicorn backend process was observed, and Translate TTS was not installed in the live plugin directory. It therefore proves neither active wrapper status nor actual QQ/model/TTS behavior.
 
@@ -121,7 +123,7 @@ For Fish free development use, configure the official `https://api.fish.audio/v1
 | `fishaudio_tts_api` | `s2.1-pro-free`, `s2.1-pro`, `s2-pro`, `s1` | Guarded fine-grained natural-language performance directions by default for S2/S2.1; fixed documented tags for S1; up to 3 directions per controlled span; S2 brackets or S1 parentheses |
 | `elevenlabs_tts_api` | `eleven_v3` only | Whitelisted v3 audio tag |
 | `minimax_tts_api` | `speech-02-hd/turbo`, `speech-2.6-hd/turbo` | Request-local `voice_setting.emotion` |
-| `gemini_tts` | Gemini 2.5 Flash/Pro Preview TTS and 3.1 Flash TTS Preview | Request-local direction and labeled transcript |
+| `gemini_tts` | Gemini 2.5 Flash/Pro Preview TTS, 3.1 Flash TTS Preview, and `gemini-3.8-flash-tts` | Request-local direction and labeled transcript |
 | Other types/models | Translation only | No emotion control is claimed or sent |
 
 For Fish, the same translation call returns `fish_cues` and optional `fish_segments`. S2/S2.1 derives fine-grained performance directions from wording, punctuation, intensity, character attitude, and conversational subtext. For example, a sharp, forceful challenge can become `[very angry, high voice]` instead of the generic `[angry]`. Segments enable within-sentence transitions and phrase-local emphasis, but their text must concatenate to the plain translation exactly. S2 directions are bounded by English-character, length, deduplication, and three-direction validation. S1 remains restricted to exact cues from the official [Fish Emotion Control reference](https://docs.fish.audio/developer-guide/core-features/emotions) and rejects the S2-only `emphasis` and `clear throat` cues. Audible actions are requested only when supported by the source text and retain an emotion-bearing direction.
