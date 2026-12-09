@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.6.0] - 2026-12-09
 
 ### Added
 
@@ -15,6 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Recover from malformed emotion JSON by requesting a plain translation once from the same model within the original deadline. If recovery also fails, synthesize the original text.
 - Support AstrBot 4.30.3 by extending the host range to `>=4.27.5,<4.31` and using effective per-session plugin settings after the removal of `SessionPluginManager`. Older hosts retain the existing session check.
+
+### Changed
+
+- Update the bilingual installation links to v1.6.0.
 
 ### Validation
 
@@ -206,7 +210,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - No source text, translated text, or credentials are intentionally written to plugin logs or persistent storage.
 - Runtime adapters are limited by owner, task, session, source path, and active patch generation.
 
-[Unreleased]: https://github.com/Yyyyyylor/astrbot_plugin_translate_tts/compare/v1.4.2...HEAD
+[1.6.0]: https://github.com/Yyyyyylor/astrbot_plugin_translate_tts/compare/v1.5.1...v1.6.0
 [1.4.2]: https://github.com/Yyyyyylor/astrbot_plugin_translate_tts/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/Yyyyyylor/astrbot_plugin_translate_tts/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/Yyyyyylor/astrbot_plugin_translate_tts/compare/v1.3.0...v1.4.0
