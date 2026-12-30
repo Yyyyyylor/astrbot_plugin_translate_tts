@@ -503,6 +503,96 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             "translate_tts.main"
         ).TranslateTTSPlugin
 
+    def preview_clients(self):
+        self.api.web = SimpleNamespace(
+            request=SimpleNamespace(username="admin", json=AsyncMock(return_value={})),
+            json_response=lambda data: data,
+            error_response=lambda message, status_code: (status_code, message),
+        )
+        return SimpleNamespace(get_sender_id=lambda: "admin", plain_result=str)
+
+    async def test_preview_is_blocked_when_disabled_invalid_or_closed(self):
+        chat = self.preview_clients()
+        for config in ({"enabled": False}, {"target_language": "custom"}, {}):
+            with self.subTest(config=config):
+                plugin = self.plugin_class(
+                    FakeContext(), self.api.AstrBotConfig(**config)
+                )
+                self.addAsyncCleanup(plugin.terminate)
+                if not config:
+                    await plugin.terminate()
+                plugin._preview_provider = Mock(
+                    side_effect=AssertionError("unexpected lookup")
+                )
+                self.api.web.request.json.return_value = {}
+                self.assertEqual((await plugin._web_preview_plan())[0], 503)
+                self.assertIn("disabled", await anext(plugin.tts_preview(chat)))
+                self.assertFalse(plugin._confirmations)
+                token = plugin._issue_confirmation(
+                    "admin", {"operation": "preview", "text": "test"}
+                )
+                self.api.web.request.json.return_value = {"confirmation": token}
+                self.assertEqual((await plugin._web_preview_generate())[0], 503)
+                self.assertIn(
+                    "disabled",
+                    await anext(plugin.tts_preview_confirm(chat, token)),
+                )
+                with self.assertRaisesRegex(RuntimeError, "disabled"):
+                    await plugin._generate_preview({"text": "test"})
+                plugin._preview_provider.assert_not_called()
+
+    async def test_preview_defaults_and_explicit_overrides(self):
+        chat = self.preview_clients()
+        context = FakeContext()
+        context.get_all_tts_providers = list
+        plugin = self.plugin_class(
+            context,
+            self.api.AstrBotConfig(
+                preview_text="configured",
+                preview_emotion="happy",
+                preview_translate=False,
+                preview_tts_provider_id="custom-tts",
+            ),
+        )
+        self.addAsyncCleanup(plugin.terminate)
+        defaults = {"text": "configured", "emotion": "happy", "translate": False}
+        self.assertEqual((await plugin._web_status())["preview_defaults"], defaults)
+        for text in ("", "typed"):
+            message = await anext(plugin.tts_preview(chat, text))
+            plan = plugin._consume_confirmation(message.split()[-1], "admin", "preview")
+            self.assertEqual(plan["text"], text or "configured")
+            self.assertFalse(plan["translate"])
+            self.assertEqual(plan["emotion"], "happy")
+            self.assertEqual(plan["provider_id"], "custom-tts")
+        explicit = plugin._validate_preview_payload(
+            {"text": "", "emotion": "sad", "translate": True}
+        )
+        self.assertIn("safe text-to-speech preview", explicit["text"])
+        self.assertEqual(explicit["emotion"], "sad")
+        self.assertTrue(explicit["translate"])
+
+    async def test_provider_response_details_do_not_reach_preview_clients(self):
+        chat = self.preview_clients()
+        plugin = self.plugin_class(FakeContext(), self.api.AstrBotConfig())
+        self.addAsyncCleanup(plugin.terminate)
+        for error in (Exception, RuntimeError, ValueError, PermissionError):
+            with self.subTest(error=error):
+                plugin._generate_preview = AsyncMock(side_effect=error("PRIVATE BODY"))
+                plan = plugin._validate_preview_payload({"text": "sample"})
+                token = plugin._issue_confirmation("admin", plan)
+                messages = [m async for m in plugin.tts_preview_confirm(chat, token)]
+                self.assertIn("failed", messages[0])
+                self.assertNotIn("PRIVATE BODY", messages[0])
+                self.api.web.request.json.return_value = {
+                    "confirmation": plugin._issue_confirmation("admin", plan)
+                }
+                self.assertEqual(
+                    await plugin._web_preview_generate(), (502, "TTS preview failed")
+                )
+                self.assertIsNone(plugin._preview_task)
+                self.assertFalse(plugin._operation_lock.locked())
+                self.assertNotIn("PRIVATE BODY", str(plugin.diagnostics.snapshot()))
+
     async def test_plugin_imports_and_terminates_with_astrbot_api_contract(self):
         plugin = self.plugin_class(FakeContext(), self.api.AstrBotConfig())
         self.assertTrue(plugin.translation_service._active)
@@ -609,7 +699,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             request=request,
             json_response=lambda data: data,
             error_response=lambda message, status_code: (status_code, message),
-            file_response=lambda path, filename: path.read_bytes(),
+            stream_response=lambda chunks, **kwargs: b"".join(chunks),
         )
 
         async def get_audio(text):

@@ -6,6 +6,7 @@
 - All ordinary and proactive synthesis still enters through `TranslatedTTSProviderProxy`; preview deliberately uses that same resolver/translation/adapter/fallback path rather than a second implementation.
 - Settings are parsed into a frozen `TranslationSettings` per plugin generation and captured by each scope. Save/reset operations report that reload is required; in-flight calls are unchanged.
 - The cleanup manifest is under `data/plugin_data/astrbot_plugin_translate_tts`, while eligible audio must resolve inside AstrBot's temporary directory and still match its registration. Legacy records remain eligible when the file has not changed since registration. No shared directory enumeration or recursive delete is performed.
+- Preview downloads stream a verified open file handle and recheck its identity before yielding each chunk. Cleanup rechecks the directory entry immediately before removal and uses a directory descriptor where supported. The final identity check and unlink are separate filesystem operations; concurrent external writers can still race them.
 - Offline tests cover parameters, state isolation, permissions/confirmation contracts, path rejection, cancellation cleanup, preprocessing, and prompt validation. They do not prove audible quality, account quota behavior, QQ delivery, or paid-service integration.
 
 This document separates runtime signature compatibility, pinned-source verification, simulated integration, and live end-to-end acceptance. Passing one level is not evidence for the levels after it.

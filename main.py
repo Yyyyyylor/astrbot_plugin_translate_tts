@@ -16,7 +16,7 @@ from .compat.astrbot_4_27 import NormalPipelineAdapter, install_astrbot_4_27_ada
 from .compat.private_companion import PrivateCompanionAdapter
 from .compat.proactive_chat import ProactiveChatAdapter
 from .config import ConfigurationError, TranslationSettings
-from .diagnostics import DiagnosticRecorder
+from .diagnostics import DiagnosticRecorder, exception_type_chain
 from .emotion import EMOTIONS
 from .file_cleanup import AudioFileRegistry, CleanupScheduler, RegisteredAudio
 from .preprocess import preprocess_text
@@ -30,6 +30,7 @@ _permission_type = getattr(
     filter, "permission_type", lambda *args, **kwargs: lambda func: func
 )
 _admin = getattr(getattr(filter, "PermissionType", object), "ADMIN", None)
+_PREVIEW_SAMPLE = "Hello. This is a safe text-to-speech preview."
 
 
 class PreviewBusy(RuntimeError):
@@ -38,6 +39,14 @@ class PreviewBusy(RuntimeError):
 
 class ConfirmationError(PermissionError):
     """The confirmation does not authorize the requested operation."""
+
+
+class PreviewUnavailable(RuntimeError):
+    """The plugin is disabled or shutting down."""
+
+
+class PreviewFailed(RuntimeError):
+    """A synthesis error whose provider details must stay private."""
 
 
 class TranslateTTSPlugin(Star):
@@ -146,7 +155,7 @@ class TranslateTTSPlugin(Star):
         if (
             self.settings.enabled
             and self.settings.enable_proactive_compat
-            and self.translation_service._active
+            and self.translation_service.active
         ):
             self.proactive_adapter.refresh_from_registry()
             self.private_companion_adapter.refresh_from_registry()
@@ -260,16 +269,24 @@ class TranslateTTSPlugin(Star):
             raise ValueError("No TTS provider is configured")
         return providers[0]
 
+    def _require_preview_enabled(self) -> None:
+        if not self.settings.enabled or not self.translation_service.active:
+            raise PreviewUnavailable("TTS preview is disabled")
+
     def _validate_preview_payload(self, payload: dict) -> dict:
+        self._require_preview_enabled()
         if not isinstance(payload, dict):
             raise TypeError("preview payload must be an object")
-        text = str(payload.get("text", "") or "").strip()
+        text = str(payload.get("text", self.settings.preview_text) or "").strip()
+        text = text or _PREVIEW_SAMPLE
         if len(text) > self.settings.max_input_chars:
             raise ValueError("preview text exceeds the configured input limit")
-        emotion = str(payload.get("emotion", "neutral") or "neutral").lower()
+        emotion = str(
+            payload.get("emotion", self.settings.preview_emotion) or "neutral"
+        ).lower()
         if emotion not in EMOTIONS:
             raise ValueError("preview emotion is invalid")
-        translate = payload.get("translate", True)
+        translate = payload.get("translate", self.settings.preview_translate)
         if not isinstance(translate, bool):
             raise TypeError("preview translate flag must be boolean")
         return {
@@ -277,14 +294,14 @@ class TranslateTTSPlugin(Star):
             "text": text,
             "emotion": emotion,
             "translate": translate,
-            "provider_id": str(payload.get("provider_id", "") or "").strip(),
+            "provider_id": str(
+                payload.get("provider_id") or self.settings.preview_tts_provider_id
+            ).strip(),
         }
 
     async def _generate_preview(self, payload: dict):
-        text = (
-            str(payload.get("text", "") or "").strip()
-            or "Hello. This is a safe text-to-speech preview."
-        )
+        self._require_preview_enabled()
+        text = payload["text"]
         provider_id = str(payload.get("provider_id", "") or "").strip()
         provider = self._preview_provider(provider_id)
         settings = replace(
@@ -335,6 +352,7 @@ class TranslateTTSPlugin(Star):
         return item[2]
 
     async def _run_confirmed_preview(self, token: str, username: str):
+        self._require_preview_enabled()
         if self._operation_lock.locked():
             raise PreviewBusy("operation already running")
         async with self._operation_lock:
@@ -345,6 +363,16 @@ class TranslateTTSPlugin(Star):
                 )
                 try:
                     return await self._preview_task
+                except (PreviewUnavailable, TimeoutError):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - sanitize third-party errors
+                    # AstrBot can include exception messages in chat replies.
+                    self.diagnostics.emit(
+                        "preview_failed",
+                        severity="warning",
+                        exception_types=exception_type_chain(exc),
+                    )
+                    raise PreviewFailed("TTS preview failed") from None
                 finally:
                     self._preview_task = None
 
@@ -425,6 +453,11 @@ class TranslateTTSPlugin(Star):
         return web.json_response(
             {
                 "providers": providers,
+                "preview_defaults": {
+                    "text": self.settings.preview_text,
+                    "emotion": self.settings.preview_emotion,
+                    "translate": self.settings.preview_translate,
+                },
                 "cleanup": cleanup,
                 "diagnostics": self._diagnostic_status(limit=50),
             }
@@ -550,13 +583,15 @@ class TranslateTTSPlugin(Star):
             return web.error_response("request body must be an object", status_code=400)
         try:
             payload = self._validate_preview_payload(payload)
+        except PreviewUnavailable as exc:
+            return web.error_response(str(exc), status_code=503)
         except (TypeError, ValueError) as exc:
             return web.error_response(str(exc), status_code=400)
         try:
             provider = self._preview_provider(str(payload.get("provider_id", "")))
-        except ValueError as exc:
-            return web.error_response(str(exc), status_code=400)
-        info = self._provider_info(provider)
+            info = self._provider_info(provider)
+        except Exception:  # noqa: BLE001 - provider metadata can contain private values
+            return web.error_response("TTS provider is unavailable", status_code=400)
         if not info["id"]:
             return web.error_response(
                 "TTS provider has no instance ID", status_code=400
@@ -589,10 +624,12 @@ class TranslateTTSPlugin(Star):
             return web.error_response(str(exc), status_code=403)
         except PreviewBusy as exc:
             return web.error_response(str(exc), status_code=409)
+        except PreviewUnavailable:
+            return web.error_response("TTS preview is disabled", status_code=503)
         except TimeoutError:
             return web.error_response("preview timed out", status_code=504)
-        except ValueError as exc:
-            return web.error_response(str(exc), status_code=400)
+        except PreviewFailed:
+            return web.error_response("TTS preview failed", status_code=502)
         except asyncio.CancelledError:
             return web.error_response("preview cancelled", status_code=409)
         path = (
@@ -636,14 +673,16 @@ class TranslateTTSPlugin(Star):
         if item is None or item[0] < time.monotonic() or item[1] != username:
             return web.error_response("download is missing or expired", status_code=403)
         del self._downloads[token]
-        path = (
-            self.audio_registry.resolve_registered(item[2])
-            if self.audio_registry
-            else None
+        chunks = (
+            self.audio_registry.open_download(item[2]) if self.audio_registry else None
         )
-        if path is None:
+        if chunks is None:
             return web.error_response("download is unavailable", status_code=404)
-        return web.file_response(path, filename=path.name)
+        return web.stream_response(
+            chunks,
+            content_type="application/octet-stream",
+            headers={"Cache-Control": "no-store", "Content-Disposition": "attachment"},
+        )
 
     @_permission_type(_admin)
     @_command("tts_diagnostics")
@@ -663,13 +702,11 @@ class TranslateTTSPlugin(Star):
         """Create an administrator-bound confirmation token without synthesizing."""
         try:
             payload = self._validate_preview_payload(
-                {
-                    "text": text,
-                    "translate": self.settings.preview_translate,
-                    "emotion": self.settings.preview_emotion,
-                    "provider_id": self.settings.preview_tts_provider_id,
-                }
+                {"text": text} if text.strip() else {}
             )
+        except PreviewUnavailable:
+            yield event.plain_result("TTS preview is disabled.")
+            return
         except (TypeError, ValueError) as exc:
             yield event.plain_result(f"TTS preview rejected: {type(exc).__name__}")
             return
@@ -689,7 +726,13 @@ class TranslateTTSPlugin(Star):
         except PreviewBusy:
             yield event.plain_result("Another Translate TTS operation is running.")
             return
-        except (PermissionError, TimeoutError, ValueError) as exc:
+        except PreviewUnavailable:
+            yield event.plain_result("TTS preview is disabled.")
+            return
+        except PreviewFailed:
+            yield event.plain_result("TTS preview failed. Check plugin diagnostics.")
+            return
+        except (ConfirmationError, TimeoutError) as exc:
             yield event.plain_result(f"TTS preview failed: {type(exc).__name__}")
             return
         except asyncio.CancelledError:

@@ -198,6 +198,10 @@ class TranslationService:
         self._active = False
 
     @property
+    def active(self) -> bool:
+        return self._active
+
+    @property
     def context(self) -> TranslationContext:
         return self._context
 

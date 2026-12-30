@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Check source length before preprocessing so oversized replies use the complete original text for TTS.
+- Apply preview defaults, block previews while disabled or misconfigured, and keep provider exception messages out of preview responses.
+- Retire failed download tokens, stream from a verified file handle, and recheck registered audio before cleanup.
+
 ## [1.6.1] - 2026-12-30
 
 ### Fixed

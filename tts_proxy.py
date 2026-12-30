@@ -137,30 +137,43 @@ class TranslatedTTSProviderProxy:
             )
             return audio
 
-        processed_text = preprocess_text(
-            source_text, settings, for_translation=not self._scope.skip_translation
-        )
-        entry.preprocessed_text = processed_text
-        if not processed_text:
-            entry.diagnostic = "preprocessed_empty"
+        # Check the original before preprocessing can remove or truncate text.
+        if len(source_text) > settings.max_input_chars:
+            entry.diagnostic = "input_too_long"
             self._emit(
-                "tts_conversion_skipped",
+                "translation_fallback",
                 severity="warning",
                 conversion=conversion,
-                reason="preprocessed_empty",
+                reason=entry.diagnostic,
+                input_chars=len(source_text),
+                max_input_chars=settings.max_input_chars,
             )
-            return None
-        if self._scope.skip_translation:
-            translated = TranslationResult(
-                source_text,
-                processed_text,
-                self._scope.preview_emotion or "neutral",
-                True,
-            )
+            translated = TranslationResult.fallback(source_text)
         else:
-            translated = await self._service.translate_for_tts(
-                processed_text, self._scope
+            processed_text = preprocess_text(
+                source_text, settings, for_translation=not self._scope.skip_translation
             )
+            entry.preprocessed_text = processed_text
+            if not processed_text:
+                entry.diagnostic = "preprocessed_empty"
+                self._emit(
+                    "tts_conversion_skipped",
+                    severity="warning",
+                    conversion=conversion,
+                    reason=entry.diagnostic,
+                )
+                return None
+            if self._scope.skip_translation:
+                translated = TranslationResult(
+                    source_text,
+                    processed_text,
+                    self._scope.preview_emotion or "neutral",
+                    True,
+                )
+            else:
+                translated = await self._service.translate_for_tts(
+                    processed_text, self._scope
+                )
         if isinstance(translated, str):
             translated = TranslationResult(
                 source_text, translated, "neutral", translated != source_text
@@ -194,7 +207,8 @@ class TranslatedTTSProviderProxy:
         entry.controlled_text = prepared.text
         entry.adapter = prepared.adapter
         if prepared.reason:
-            entry.diagnostic = prepared.reason
+            if entry.diagnostic != "input_too_long":
+                entry.diagnostic = prepared.reason
             logger.info(
                 "Translate TTS emotion adapter degraded: reason=%s type=%s source=%s",
                 prepared.reason,

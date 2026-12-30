@@ -54,7 +54,7 @@
     <label id="providerLabel" for="provider">TTS 提供商</label>
     <select id="provider"></select>
     <label><input id="translate" type="checkbox" checked> <span id="translateLabel">试听前先翻译</span></label>
-    <button id="plan">生成试听计划</button>
+    <button id="plan" disabled>生成试听计划</button>
     <button id="generate" disabled>确认可能消耗额度并生成</button>
     <button id="cancel">取消试听</button>
     <div id="previewStatus" class="status"></div>
@@ -117,8 +117,14 @@ const diagnosticSummary=d=>{
     `${t('diagnostics_events','最近事件')}：${events.length?`\n${JSON.stringify(events,null,2)}`:t('diagnostics_empty','暂无诊断事件。')}`
   ].join('\n');
 };
-async function load(){
+async function load(initial=false){
   const d=await bridge.apiGet('status');
+  if(initial&&previewRevision===0&&d.preview_defaults){
+    const defaults=d.preview_defaults;
+    $('text').value=defaults.text;
+    $('emotion').value=defaults.emotion;
+    $('translate').checked=defaults.translate;
+  }
   const p=$('provider'),selected=p.value;p.innerHTML='';
   const automatic=document.createElement('option');automatic.value='';automatic.textContent=t('provider_auto','自动 / 使用配置默认值');p.appendChild(automatic);
   for(const x of d.providers||[]){const o=document.createElement('option');o.value=x.id;o.textContent=`${x.id||t('unnamed','未命名')} - ${x.type}`;p.appendChild(o)}
@@ -173,7 +179,19 @@ $('generate').onclick=()=>busy($('generate'),async()=>{
     for(const id of controls)$(id).disabled=false;
   }
 });
-$('download').onclick=()=>busy($('download'),async()=>{const token=downloadToken;await bridge.download('preview-download',{token},'translate-tts-preview-audio');if(token===downloadToken)downloadToken=''});
+$('download').onclick=()=>busy($('download'),async()=>{
+  const token=downloadToken,revision=previewRevision;
+  downloadToken='';
+  try{
+    await bridge.download('preview-download',{token},'translate-tts-preview-audio');
+  }catch(error){
+    if(revision===previewRevision){
+      $('download').hidden=true;
+      $('previewStatus').textContent=t('preview_plan_again','请重新生成试听计划后再试。');
+    }
+    throw error;
+  }
+});
 $('cancel').onclick=()=>busy($('cancel'),async()=>{
   const revision=previewRevision;
   const d=await bridge.apiPost('preview-cancel',{});
@@ -218,7 +236,8 @@ bridge.ready().then(async()=>{
   for(const [id,[key,fallback]] of Object.entries(labels)){$(id).textContent=t(key,fallback)}
   document.title=$('pageTitle').textContent;
   for(const option of $('emotion').options){option.textContent=t(`emotion_${option.value}`,option.textContent)}
-  await load();
+  await load(true);
+  $('plan').disabled=false;
 }).catch(e=>$('previewStatus').textContent=`${t('operation_failed','操作失败')}：${e.message||e}`);
 </script>
 </body>

@@ -236,6 +236,45 @@ class ContinuityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FileCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_download_checks_open_handle_and_rejects_in_place_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "preview.wav"
+            audio.write_bytes(b"original")
+            registry = AudioFileRegistry(root / "manifest.json", [root])
+            receipt = await registry.register(audio)
+            # Simulate a stale path lookup just before the actual open.
+            audio.write_bytes(b"changed contents")
+            with patch.object(registry, "resolve_registered", return_value=audio):
+                self.assertIsNone(registry.open_download(receipt))
+            receipt = await registry.register(audio)
+            chunks = registry.open_download(receipt)
+            self.assertIsNotNone(chunks)
+            audio.write_bytes(b"later preview")
+            with self.assertRaises(OSError):
+                next(chunks)
+
+    async def test_cleanup_rechecks_reused_path_immediately_before_unlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "preview.wav"
+            audio.write_bytes(b"original")
+            registry = AudioFileRegistry(root / "manifest.json", [root])
+            await registry.register(audio)
+            unlink = registry._unlink_unchanged
+
+            def reuse_path(path, expected):
+                path.write_bytes(b"another preview")
+                return unlink(path, expected)
+
+            with patch.object(registry, "_unlink_unchanged", side_effect=reuse_path):
+                result = await registry.cleanup(
+                    1, now=datetime.now(UTC) + timedelta(days=2)
+                )
+            self.assertEqual(result.deleted_files, 0)
+            self.assertEqual(audio.read_bytes(), b"another preview")
+            self.assertIsNone(registry.resolve_registered(audio))
+
     async def test_registration_failure_returns_audio_without_authorizing_download_or_cleanup(
         self,
     ):
@@ -403,6 +442,19 @@ class PreprocessProxyTests(unittest.IsolatedAsyncioTestCase):
         finally:
             current_translation_scope.reset(token)
         return audio, provider.calls, context.calls, current.conversions[0]
+
+    async def test_source_limit_precedes_truncation_and_removal(self):
+        for text in ("x" * 4000 + "end", "> " + "x" * 4000):
+            with self.subTest(prefix=text[:2]):
+                audio, spoken, llm, entry = await self.convert(text, quote_mode="skip")
+                self.assertEqual(audio, "audio")
+                self.assertEqual(spoken, [text])
+                self.assertEqual(llm, [])
+                self.assertEqual(entry.diagnostic, "input_too_long")
+                self.assertIsNone(entry.preprocessed_text)
+        _, spoken, llm, _ = await self.convert("x" * 4000, emotion_enabled=False)
+        self.assertEqual(spoken, ["translated"])
+        self.assertEqual(len(llm), 1)
 
     async def test_empty_preprocess_never_calls_llm_or_tts(self):
         audio, tts, llm, _ = await self.convert("> only quote", quote_mode="skip")

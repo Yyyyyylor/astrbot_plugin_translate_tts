@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -121,6 +122,68 @@ class AudioFileRegistry:
         except OSError:
             return None
 
+    def open_download(self, receipt: RegisteredAudio) -> Iterator[bytes] | None:
+        """Validate the open file and stream that handle, never reopen its path."""
+        path = self.resolve_registered(receipt)
+        if path is None:
+            return None
+
+        def opener(name: str, flags: int) -> int:
+            return os.open(
+                name,
+                flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            )
+
+        try:
+            audio = open(path, "rb", opener=opener)  # noqa: SIM115 - chunks owns the handle
+        except OSError:
+            return None
+        try:
+            if self._file_identity(os.fstat(audio.fileno())) != receipt.identity:
+                audio.close()
+                return None
+        except OSError:
+            audio.close()
+            return None
+
+        def chunks() -> Iterator[bytes]:
+            with audio:
+                while True:
+                    chunk = audio.read(64 * 1024)
+                    if (
+                        self._file_identity(os.fstat(audio.fileno()))
+                        != receipt.identity
+                    ):
+                        raise OSError("preview audio changed during download")
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return chunks()
+
+    @classmethod
+    def _unlink_unchanged(cls, path: Path, expected: os.stat_result) -> bool:
+        """Recheck the directory entry immediately before deletion."""
+        if os.unlink in os.supports_dir_fd and os.stat in os.supports_dir_fd:
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            parent = os.open(path.parent, flags)
+            try:
+                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                if cls._file_identity(current) != cls._file_identity(expected):
+                    return False
+                os.unlink(path.name, dir_fd=parent)
+            finally:
+                os.close(parent)
+        else:
+            if cls._file_identity(path.lstat()) != cls._file_identity(expected):
+                return False
+            path.unlink()
+        return True
+
     async def cleanup(
         self, retention_days: int, *, now: datetime | None = None
     ) -> CleanupResult:
@@ -148,7 +211,8 @@ class AudioFileRegistry:
                     retained[raw] = record
                     continue
                 try:
-                    path.unlink()
+                    if not self._unlink_unchanged(path, stat):
+                        continue
                 except OSError as exc:
                     errors.add(type(exc).__name__)
                     retained[raw] = record

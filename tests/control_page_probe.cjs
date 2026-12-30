@@ -40,7 +40,7 @@ const pageHtml = fs.readFileSync("pages/control/index.html", "utf8");
 const pageScript = pageHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1];
 assert.ok(pageScript, "control page inline script exists");
 
-async function createPage() {
+async function createPage(previewDefaults) {
   const elements = new Map();
   const alerts = [];
   const calls = [];
@@ -54,7 +54,9 @@ async function createPage() {
   const bridge = {
     ready: async () => ({}),
     t: (_key, fallback) => fallback,
-    apiGet: async () => ({ providers: [], cleanup: null, diagnostics: null }),
+    apiGet: async () => ({
+      providers: [], cleanup: null, diagnostics: null, preview_defaults: previewDefaults,
+    }),
     apiPost: async (endpoint, body) => {
       calls.push({ endpoint, body });
       const queued = handlers.get(endpoint);
@@ -78,7 +80,10 @@ async function createPage() {
       if (endpoint === "preview-cancel") return { cancelled: false };
       return {};
     },
-    download: async () => {},
+    download: async (endpoint, params) => {
+      calls.push({ endpoint, params });
+      return handlers.get(endpoint)?.shift()?.(params);
+    },
   };
   const document = {
     getElementById: getElement,
@@ -107,6 +112,41 @@ async function createPage() {
       handlers.set(endpoint, queued);
     },
   };
+}
+
+async function testDefaultsAppliedOnlyOnInitialLoad() {
+  const defaults = { text: "configured", emotion: "happy", translate: false };
+  const page = await createPage(defaults);
+  await page.click("plan");
+  const body = page.calls.at(-1).body;
+  assert.equal(body.text, defaults.text);
+  assert.equal(body.emotion, defaults.emotion);
+  assert.equal(body.translate, false);
+  page.getElement("text").value = "edited";
+  page.getElement("text").dispatch("input");
+  page.getElement("translate").checked = true;
+  await page.click("refreshDiagnostics");
+  await page.click("plan");
+  assert.equal(page.calls.at(-1).body.text, "edited");
+  assert.equal(page.calls.at(-1).body.translate, true);
+}
+
+async function testFailedDownloadConsumesToken() {
+  const page = await createPage();
+  await page.click("plan");
+  await page.click("generate");
+  page.queue("preview-download", () => { throw new Error("download is unavailable"); });
+  await page.click("download");
+  assert.equal(page.getElement("download").disabled, true);
+  assert.equal(page.getElement("download").hidden, true);
+  await page.click("download");
+  await page.click("plan");
+  await page.click("generate");
+  await page.click("download");
+  assert.deepEqual(
+    page.calls.filter(call => call.endpoint === "preview-download").map(call => call.params.token),
+    ["download-1", "download-2"],
+  );
 }
 
 async function testCanceledPreviewRequiresNewPlan() {
@@ -248,6 +288,8 @@ async function testFailedCleanupRequiresNewPlan() {
 
 async function main() {
   const tests = [
+    testDefaultsAppliedOnlyOnInitialLoad,
+    testFailedDownloadConsumesToken,
     testCanceledPreviewRequiresNewPlan,
     testTimeoutAndFailureRequireNewPlans,
     testBusyPreviewCanRetrySameConfirmation,
