@@ -3,15 +3,18 @@ from __future__ import annotations
 import asyncio
 import importlib
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from translate_tts.config import ConfigurationError, TranslationSettings
 from translate_tts.diagnostics import DiagnosticRecorder
+from translate_tts.file_cleanup import AudioFileRegistry
 from translate_tts.scope import TranslationScope
 from translate_tts.translation import TranslationService
 
@@ -460,7 +463,7 @@ class TranslationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LifecycleTests(unittest.IsolatedAsyncioTestCase):
-    async def test_plugin_imports_and_terminates_with_astrbot_api_contract(self):
+    def setUp(self):
         astrbot = types.ModuleType("astrbot")
         api = types.ModuleType("astrbot.api")
         event = types.ModuleType("astrbot.api.event")
@@ -474,62 +477,207 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.context = context
 
         api.AstrBotConfig = AstrBotConfig
-        config_errors = []
-        api.logger = SimpleNamespace(error=lambda *args: config_errors.append(args))
+        self.config_errors = []
+        api.logger = SimpleNamespace(
+            error=lambda *args: self.config_errors.append(args)
+        )
         event.filter = SimpleNamespace(
             on_plugin_loaded=lambda: lambda function: function,
             on_plugin_unloaded=lambda: lambda function: function,
         )
         star.Context = object
         star.Star = Star
-        saved = {
-            name: sys.modules.get(name)
-            for name in (
-                "astrbot",
-                "astrbot.api",
-                "astrbot.api.event",
-                "astrbot.api.star",
-            )
-        }
-        try:
-            sys.modules.update(
+        self.enterContext(
+            patch.dict(
+                sys.modules,
                 {
                     "astrbot": astrbot,
                     "astrbot.api": api,
                     "astrbot.api.event": event,
                     "astrbot.api.star": star,
-                }
+                },
             )
-            module = importlib.import_module("translate_tts.main")
-            plugin = module.TranslateTTSPlugin(FakeContext(), AstrBotConfig())
-            self.assertTrue(plugin.translation_service._active)
-            confirmation = plugin._issue_confirmation("admin", {"operation": "preview"})
-            self.assertEqual(
-                plugin._consume_confirmation(confirmation, "admin")["operation"],
-                "preview",
-            )
-            with self.assertRaises(PermissionError):
-                plugin._consume_confirmation(confirmation, "admin")
-            await plugin.terminate()
-            self.assertFalse(plugin.translation_service._active)
+        )
+        self.api = api
+        self.plugin_class = importlib.import_module(
+            "translate_tts.main"
+        ).TranslateTTSPlugin
 
-            invalid_plugin = module.TranslateTTSPlugin(
-                FakeContext(),
-                AstrBotConfig(target_language="custom"),
+    async def test_plugin_imports_and_terminates_with_astrbot_api_contract(self):
+        plugin = self.plugin_class(FakeContext(), self.api.AstrBotConfig())
+        self.assertTrue(plugin.translation_service._active)
+        confirmation = plugin._issue_confirmation("admin", {"operation": "preview"})
+        with self.assertRaises(PermissionError):
+            plugin._consume_confirmation(confirmation, "another", "preview")
+        with self.assertRaises(PermissionError):
+            plugin._consume_confirmation(confirmation, "admin", "cleanup")
+        self.assertEqual(
+            plugin._consume_confirmation(confirmation, "admin", "preview")["operation"],
+            "preview",
+        )
+        with self.assertRaises(PermissionError):
+            plugin._consume_confirmation(confirmation, "admin", "preview")
+        await plugin.terminate()
+        self.assertFalse(plugin.translation_service._active)
+
+        invalid_plugin = self.plugin_class(
+            FakeContext(), self.api.AstrBotConfig(target_language="custom")
+        )
+        self.assertFalse(invalid_plugin.settings.enabled)
+        self.assertFalse(invalid_plugin.translation_service._active)
+        configuration_errors = [
+            args for args in self.config_errors if "configuration is invalid" in args[0]
+        ]
+        self.assertEqual(len(configuration_errors), 1)
+
+    async def test_busy_confirmations_can_retry_after_cross_entry_preview_cancel(self):
+        plugin = self.plugin_class(FakeContext(), self.api.AstrBotConfig())
+        self.addAsyncCleanup(plugin.terminate)
+        request = SimpleNamespace(username="dashboard", json=AsyncMock())
+        self.api.web = SimpleNamespace(
+            request=request,
+            json_response=lambda data: data,
+            error_response=lambda message, status_code: (status_code, message),
+        )
+        chat = SimpleNamespace(get_sender_id=lambda: "chat", plain_result=str)
+        started = asyncio.Event()
+
+        async def generate(preview):
+            if preview["text"] == "first":
+                started.set()
+                await asyncio.Future()
+            return "ready.wav", Path("ready.wav")
+
+        plugin._generate_preview = AsyncMock(side_effect=generate)
+        plugin.audio_registry = Mock()
+        plugin.audio_registry.resolve_registered.return_value = Path("ready.wav")
+
+        def confirmation(user, text):
+            return plugin._issue_confirmation(
+                user, {"operation": "preview", "text": text}
             )
-            self.assertFalse(invalid_plugin.settings.enabled)
-            self.assertFalse(invalid_plugin.translation_service._active)
-            configuration_errors = [
-                args for args in config_errors if "configuration is invalid" in args[0]
-            ]
-            self.assertEqual(len(configuration_errors), 1)
-        finally:
-            sys.modules.pop("translate_tts.main", None)
-            for name, module in saved.items():
-                if module is None:
-                    sys.modules.pop(name, None)
+
+        first = confirmation("dashboard", "first")
+        web_token = confirmation("dashboard", "second")
+        chat_token = confirmation("chat", "third")
+        request.json.return_value = {"confirmation": first}
+        running = asyncio.create_task(plugin._web_preview_generate())
+        await asyncio.wait_for(started.wait(), timeout=1)
+
+        request.json.return_value = {"confirmation": web_token}
+        self.assertEqual(
+            await plugin._web_preview_generate(), (409, "operation already running")
+        )
+        busy = [
+            message async for message in plugin.tts_preview_confirm(chat, chat_token)
+        ]
+        self.assertEqual(busy, ["Another Translate TTS operation is running."])
+        cancelled = [message async for message in plugin.tts_preview_cancel(chat)]
+        self.assertEqual(cancelled, ["TTS preview cancellation requested."])
+        self.assertEqual(await running, (409, "preview cancelled"))
+        self.assertFalse(plugin._operation_lock.locked())
+        self.assertIsNone(plugin._preview_task)
+
+        self.assertIn("download", await plugin._web_preview_generate())
+        self.assertEqual((await plugin._web_preview_generate())[0], 403)
+        success = [
+            message async for message in plugin.tts_preview_confirm(chat, chat_token)
+        ]
+        self.assertEqual(success, ["TTS preview generated: ready.wav"])
+        self.assertEqual(plugin._generate_preview.await_count, 3)
+
+        # A previous registration for the same path cannot authorize this preview.
+        request.json.return_value = {
+            "confirmation": confirmation("dashboard", "cached")
+        }
+        plugin._generate_preview = AsyncMock(return_value=("ready.wav", None))
+        self.assertEqual((await plugin._web_preview_generate())[0], 502)
+        plugin.audio_registry.resolve_registered.assert_called_once_with(
+            Path("ready.wav")
+        )
+
+    async def test_preview_binds_provider_and_download_to_original_file(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "preview.wav"
+        context = FakeContext()
+        plugin = self.plugin_class(context, self.api.AstrBotConfig())
+        self.addAsyncCleanup(plugin.terminate)
+        registry = AudioFileRegistry(root / "manifest.json", [root])
+        plugin.audio_registry = plugin.translation_service.audio_registry = registry
+        request = SimpleNamespace(username="admin", json=AsyncMock(), query={})
+        self.api.web = SimpleNamespace(
+            request=request,
+            json_response=lambda data: data,
+            error_response=lambda message, status_code: (status_code, message),
+            file_response=lambda path, filename: path.read_bytes(),
+        )
+
+        async def get_audio(text):
+            path.write_bytes(text.encode())
+            return str(path)
+
+        provider = SimpleNamespace(
+            get_audio=get_audio, meta=lambda: SimpleNamespace(id="tts", type="plain")
+        )
+        providers = [provider]
+        context.get_provider_by_id = lambda key: provider if key == "tts" else None
+        context.get_all_tts_providers = lambda: providers
+        for replace_audio in (False, True):
+            request.json.return_value = {"text": "original", "translate": False}
+            plan = await plugin._web_preview_plan()
+            providers.insert(0, object())
+            request.json.return_value = {"confirmation": plan["confirmation"]}
+            result = await plugin._web_preview_generate()
+            providers.pop(0)
+            request.query = {"token": result["download"]}
+            if replace_audio:
+                path.write_bytes(b"different audio")
+                await registry.register(path)
+                self.assertEqual((await plugin._web_preview_download())[0], 404)
+            else:
+                self.assertEqual(await plugin._web_preview_download(), b"original")
+            self.assertEqual((await plugin._web_preview_download())[0], 403)
+
+        request.json.return_value = await plugin._web_cleanup_plan()
+        async with plugin._operation_lock:
+            self.assertEqual((await plugin._web_cleanup_run())[0], 409)
+        self.assertEqual(
+            (await plugin._web_cleanup_run())["result"]["deleted_files"], 0
+        )
+        self.assertEqual((await plugin._web_cleanup_run())[0], 403)
+
+    async def test_untranslated_preview_never_retries_an_unchanged_original(self):
+        context = FakeContext()
+        plugin = self.plugin_class(context, self.api.AstrBotConfig())
+        self.addAsyncCleanup(plugin.terminate)
+        synthesize = AsyncMock()
+
+        async def get_audio(text):
+            return await synthesize(text)
+
+        provider = SimpleNamespace(
+            get_audio=get_audio, meta=lambda: SimpleNamespace(id="tts", type="plain")
+        )
+        context.get_provider_by_id = lambda _: provider
+        context.get_all_tts_providers = lambda: [provider]
+        preview = {"provider_id": "tts", "translate": False, "text": "original"}
+        for outcome in (None, RuntimeError("failure")):
+            with self.subTest(outcome=outcome):
+                synthesize.reset_mock()
+                synthesize.side_effect = [outcome]
+                if isinstance(outcome, Exception):
+                    with self.assertRaises(RuntimeError):
+                        await plugin._generate_preview(preview)
                 else:
-                    sys.modules[name] = module
+                    self.assertEqual(
+                        await plugin._generate_preview(preview), (None, None)
+                    )
+                synthesize.assert_awaited_once_with("original")
+        events = plugin.diagnostics.snapshot()["recent_events"]
+        self.assertFalse(
+            any(event["event"] == "tts_retry_original" for event in events)
+        )
+        self.assertEqual(context.generate_calls, [])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from typing import Any
 
 from .diagnostics import exception_type_chain
 from .emotion import TranslationResult
+from .file_cleanup import RegisteredAudio
 from .preprocess import preprocess_text
 from .scope import TranslationScope, current_translation_scope
 from .translation import TranslationService
@@ -45,10 +46,18 @@ class TranslatedTTSProviderProxy:
             and current_translation_scope.get() is self._scope
         )
 
-    async def _register_audio(self, audio: Any) -> None:
+    async def _register_audio(self, audio: Any) -> RegisteredAudio | None:
         register = getattr(self._service, "register_audio", None)
         if callable(register):
-            await register(audio)
+            try:
+                return await register(audio)
+            except Exception as exc:  # noqa: BLE001 - registration must not discard ready audio
+                self._emit(
+                    "audio_registration_failed",
+                    severity="warning",
+                    exception_types=exception_type_chain(exc),
+                )
+        return None
 
     def _emit(self, event: str, **fields: Any) -> None:
         diagnostics = getattr(self._service, "diagnostics", None)
@@ -115,11 +124,12 @@ class TranslatedTTSProviderProxy:
             )
         if not resolution.translate:
             audio = await original(*bound.args, **bound.kwargs)
-            await self._register_audio(audio)
+            entry.registered_audio = await self._register_audio(audio)
             entry.audio_result = audio
             self._emit(
                 "tts_conversion_completed",
                 conversion=conversion,
+                translation_succeeded=False,
                 translated=False,
                 attempts=1,
                 audio_kind=self._audio_kind(audio),
@@ -191,11 +201,21 @@ class TranslatedTTSProviderProxy:
                 resolution.kind or "unknown",
                 self._scope.source,
             )
-        selected_original = prepared.provider.get_audio
         bound.arguments["text"] = prepared.text
+        translation_succeeded = translated.success and not self._scope.skip_translation
+        # Untranslated previews may still have preprocessing or voice controls.
+        preview_modified = self._scope.skip_translation and (
+            prepared.text != source_text
+            or (
+                translated.emotion != "neutral"
+                and prepared.provider is not resolution.provider
+            )
+        )
+        retry_original = translation_succeeded or preview_modified
         attempts = 1
+        retry_exception_types = ""
         try:
-            audio = await selected_original(*bound.args, **bound.kwargs)
+            audio = await prepared.provider.get_audio(*bound.args, **bound.kwargs)
         except asyncio.CancelledError:
             self._emit(
                 "tts_conversion_cancelled",
@@ -204,7 +224,7 @@ class TranslatedTTSProviderProxy:
             )
             raise
         except Exception as exc:
-            if not translated.success:
+            if not retry_original:
                 self._emit(
                     "tts_conversion_failed",
                     severity="warning",
@@ -214,16 +234,22 @@ class TranslatedTTSProviderProxy:
                     exception_types=exception_type_chain(exc),
                 )
                 raise
+            audio = None
+            retry_exception_types = exception_type_chain(exc)
+
+        if not audio and retry_original:
+            first_input = "translated" if translation_succeeded else "preview"
+            failure = "error" if retry_exception_types else "empty"
             self._emit(
                 "tts_retry_original",
                 severity="warning",
                 conversion=conversion,
-                reason="translated_tts_error",
-                exception_types=exception_type_chain(exc),
+                reason=f"{first_input}_tts_{failure}",
+                exception_types=retry_exception_types or "none",
             )
             fallback = prepare_call(
                 resolution,
-                TranslationResult(source_text, source_text, "neutral", False),
+                TranslationResult.fallback(source_text),
                 settings,
                 dynamic_emotion=False,
             )
@@ -231,8 +257,6 @@ class TranslatedTTSProviderProxy:
             attempts = 2
             try:
                 audio = await fallback.provider.get_audio(*bound.args, **bound.kwargs)
-            except asyncio.CancelledError:
-                raise
             except Exception as fallback_exc:
                 self._emit(
                     "tts_conversion_failed",
@@ -243,40 +267,8 @@ class TranslatedTTSProviderProxy:
                     exception_types=exception_type_chain(fallback_exc),
                 )
                 raise
-        else:
-            if not audio and translated.success:
-                self._emit(
-                    "tts_retry_original",
-                    severity="warning",
-                    conversion=conversion,
-                    reason="translated_tts_empty",
-                )
-                fallback = prepare_call(
-                    resolution,
-                    TranslationResult(source_text, source_text, "neutral", False),
-                    settings,
-                    dynamic_emotion=False,
-                )
-                bound.arguments["text"] = fallback.text
-                attempts = 2
-                try:
-                    audio = await fallback.provider.get_audio(
-                        *bound.args, **bound.kwargs
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as fallback_exc:
-                    self._emit(
-                        "tts_conversion_failed",
-                        severity="warning",
-                        conversion=conversion,
-                        reason="original_retry_error",
-                        attempts=2,
-                        exception_types=exception_type_chain(fallback_exc),
-                    )
-                    raise
         entry.audio_result = audio
-        await self._register_audio(audio)
+        entry.registered_audio = await self._register_audio(audio)
         elapsed_ms = round((time.monotonic() - started) * 1000)
         self._emit(
             "tts_conversion_completed",
@@ -286,7 +278,8 @@ class TranslatedTTSProviderProxy:
                 else "info"
             ),
             conversion=conversion,
-            translated=translated.success,
+            translation_succeeded=translation_succeeded,
+            translated=translation_succeeded and attempts == 1,
             attempts=attempts,
             provider_type=resolution.kind or "unknown",
             adapter=entry.adapter,

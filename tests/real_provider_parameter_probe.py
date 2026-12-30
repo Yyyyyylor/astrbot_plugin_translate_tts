@@ -12,6 +12,7 @@ import json
 import tempfile
 from contextlib import ExitStack
 from dataclasses import replace
+from inspect import getfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -106,6 +107,16 @@ async def main() -> None:
 
 
 async def run_probe() -> None:
+    package_dir = Path(astrbot.__file__).resolve().parent
+    for provider_class in (
+        ProviderFishAudioTTSAPI,
+        ProviderElevenLabsTTSAPI,
+        ProviderMiniMaxTTSAPI,
+        ProviderGeminiTTSAPI,
+    ):
+        assert Path(getfile(provider_class)).resolve().parent == (
+            package_dir / "core/provider/sources"
+        )
     host_release = Version(astrbot.__version__).release
     uses_4_30_providers = host_release >= (4, 30)
     settings = TranslationSettings()
@@ -117,19 +128,21 @@ async def run_probe() -> None:
         ("nostalgic", "whispering", "sighing"),
     )
 
-    fish = ProviderFishAudioTTSAPI.__new__(ProviderFishAudioTTSAPI)
-    fish.provider_config = {"id": "fish", "type": "fishaudio_tts_api"}
-    fish.model_name = "s2-pro"
-    original_headers = {
-        "Authorization": "Bearer fake",
-        "User-Agent": "probe-agent",
-        "model": "s2-pro",
-    }
-    fish.headers = original_headers.copy()
-    fish.api_base = "https://api.fish.audio/v1"
-    fish.timeout = 1
-    fish.proxy = ""
-    fish.reference_id = "a" * 32
+    # Omit the model to exercise AstrBot's real default.
+    fish = ProviderFishAudioTTSAPI(
+        {
+            "id": "fish",
+            "type": "fishaudio_tts_api",
+            "api_key": "fake",
+            "fishaudio-tts-reference-id": "a" * 32,
+        },
+        {},
+    )
+    host_fish_model = "s3-pro" if host_release >= (4, 30, 4) else "s2-pro"
+    # Exercise header preservation even on older hosts that do not set a User-Agent.
+    fish.headers.setdefault("User-Agent", "probe-agent")
+    original_headers = fish.headers.copy()
+    assert original_headers["model"] == fish.get_model() == host_fish_model
 
     fish_formats = [("wav", 128, b"RIFF")]
     if uses_4_30_providers:
@@ -140,6 +153,7 @@ async def run_probe() -> None:
         prepared = prepare_call(
             ProviderResolution(fish, "fishaudio_tts_api"), result, settings
         )
+        assert prepared.provider.get_model() == "s2.1-pro-free"
         assert "content-type" not in prepared.provider.headers
         path = Path(await prepared.provider.get_audio(prepared.text))
         assert path.suffix == f".{audio_format}"
@@ -157,7 +171,13 @@ async def run_probe() -> None:
         assert body["mp3_bitrate"] == bitrate
         assert body["reference_id"] == fish.reference_id
         assert fish.headers == original_headers
-        assert fish.model_name == "s2-pro"
+        assert fish.get_model() == host_fish_model
+
+    # A subsequent native call must still send the host's model and plain text.
+    await fish.get_audio("原文")
+    _, _, request = FishClient.captured
+    assert request["headers"]["model"] == host_fish_model
+    assert ormsgpack.unpackb(request["content"])["text"] == "原文"
 
     eleven = ProviderElevenLabsTTSAPI.__new__(ProviderElevenLabsTTSAPI)
     eleven.provider_config = {"id": "eleven", "type": "elevenlabs_tts_api"}
@@ -240,6 +260,7 @@ async def run_probe() -> None:
         assert gemini.prefix == "Existing style"
 
     print(f"AstrBot {astrbot.__version__} provider parameter probe: PASS (4 providers)")
+    print(f"Source package: {package_dir}")
 
 
 if __name__ == "__main__":

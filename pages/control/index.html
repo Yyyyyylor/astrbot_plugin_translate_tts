@@ -81,6 +81,8 @@ const bridge=window.AstrBotPluginPage;
 let previewToken='',cleanupToken='',downloadToken='';
 const $=id=>document.getElementById(id);
 const t=(key,fallback)=>bridge.t(`pages.control.${key}`,fallback);
+// The Pages bridge forwards the backend's message without the HTTP status.
+const operationIsBusy=error=>error?.message==='operation already running';
 const busy=async(btn,fn)=>{
   btn.disabled=true;
   try{await fn()}
@@ -117,9 +119,10 @@ const diagnosticSummary=d=>{
 };
 async function load(){
   const d=await bridge.apiGet('status');
-  const p=$('provider');p.innerHTML='';
+  const p=$('provider'),selected=p.value;p.innerHTML='';
   const automatic=document.createElement('option');automatic.value='';automatic.textContent=t('provider_auto','自动 / 使用配置默认值');p.appendChild(automatic);
   for(const x of d.providers||[]){const o=document.createElement('option');o.value=x.id;o.textContent=`${x.id||t('unnamed','未命名')} - ${x.type}`;p.appendChild(o)}
+  if(selected){p.value=selected;if(!p.value){p.value='';invalidatePreview()}}
   $('cleanupStatus').textContent=cleanupSummary(d.cleanup);
   $('diagnosticsStatus').textContent=diagnosticSummary(d.diagnostics);
 }
@@ -127,13 +130,81 @@ for(const [id,target] of [['resetTranslation','translation'],['resetEmotion','em
   $(id).onclick=()=>busy($(id),async()=>{await bridge.apiPost('reset-prompts',{target});$('resetStatus').textContent=`${t('prompt_reset_saved','默认提示词已恢复。')} ${t('reload_required','请重载插件以应用更改。')}`})
 }
 $('pre').onclick=()=>busy($('pre'),async()=>{$('preStatus').textContent=(await bridge.apiPost('preprocess',{text:$('preText').value})).text||''});
-$('plan').onclick=()=>busy($('plan'),async()=>{const body={text:$('text').value,emotion:$('emotion').value,translate:$('translate').checked,provider_id:$('provider').value};const d=await bridge.apiPost('preview-plan',body);previewToken=d.confirmation;$('generate').disabled=false;$('previewStatus').textContent=`${t('preview_warning','真实合成可能消耗提供商额度。')}\n\n${providerSummary(d.provider)}`});
-$('generate').onclick=()=>busy($('generate'),async()=>{const d=await bridge.apiPost('preview-generate',{confirmation:previewToken});previewToken='';downloadToken=d.download;$('download').hidden=false;$('previewStatus').textContent=t('preview_generated','试听音频生成成功。')});
-$('download').onclick=()=>busy($('download'),async()=>{const token=downloadToken;await bridge.download('preview-download',{token},'translate-tts-preview-audio');downloadToken=''});
-$('cancel').onclick=()=>busy($('cancel'),async()=>{const d=await bridge.apiPost('preview-cancel',{});$('previewStatus').textContent=d.cancelled?t('preview_cancelled','试听任务已取消。'):t('preview_not_running','当前没有正在运行的试听任务。')});
+let previewRevision=0;
+function invalidatePreview(){
+  previewRevision++;
+  previewToken='';
+  downloadToken='';
+  $('download').hidden=true;
+  $('generate').disabled=true;
+  $('previewStatus').textContent='';
+}
+const previewFields=['text','emotion','translate','provider'];
+for(const id of previewFields)$(id).addEventListener('input',invalidatePreview);
+$('plan').onclick=()=>busy($('plan'),async()=>{
+  invalidatePreview();
+  const revision=previewRevision;
+  const body={text:$('text').value,emotion:$('emotion').value,translate:$('translate').checked,provider_id:$('provider').value};
+  const d=await bridge.apiPost('preview-plan',body);
+  if(revision!==previewRevision)return;
+  previewToken=d.confirmation;
+  $('generate').disabled=false;
+  $('previewStatus').textContent=`${t('preview_warning','真实合成可能消耗提供商额度。')}\n\n${providerSummary(d.provider)}`;
+});
+$('generate').onclick=()=>busy($('generate'),async()=>{
+  const revision=previewRevision;
+  const controls=[...previewFields,'plan'];
+  for(const id of controls)$(id).disabled=true;
+  try{
+    const d=await bridge.apiPost('preview-generate',{confirmation:previewToken});
+    if(revision!==previewRevision)return;
+    previewToken='';
+    downloadToken=d.download;
+    $('download').hidden=false;
+    $('download').disabled=false;
+    $('previewStatus').textContent=t('preview_generated','试听音频生成成功。');
+  }catch(error){
+    if(revision===previewRevision&&!operationIsBusy(error)){
+      invalidatePreview();
+      $('previewStatus').textContent=t('preview_plan_again','请重新生成试听计划后再试。');
+    }
+    throw error;
+  }finally{
+    for(const id of controls)$(id).disabled=false;
+  }
+});
+$('download').onclick=()=>busy($('download'),async()=>{const token=downloadToken;await bridge.download('preview-download',{token},'translate-tts-preview-audio');if(token===downloadToken)downloadToken=''});
+$('cancel').onclick=()=>busy($('cancel'),async()=>{
+  const revision=previewRevision;
+  const d=await bridge.apiPost('preview-cancel',{});
+  if(revision!==previewRevision)return;
+  $('previewStatus').textContent=d.cancelled?t('preview_cancelled','试听任务已取消。'):t('preview_not_running','当前没有正在运行的试听任务。');
+});
 $('refreshDiagnostics').onclick=()=>busy($('refreshDiagnostics'),load);
-$('cleanupPlan').onclick=()=>busy($('cleanupPlan'),async()=>{const d=await bridge.apiPost('cleanup-plan',{});cleanupToken=d.confirmation;$('cleanupRun').disabled=false;$('cleanupStatus').textContent=t('cleanup_warning','即将删除已登记的过期文件。')});
-$('cleanupRun').onclick=()=>busy($('cleanupRun'),async()=>{const token=cleanupToken;cleanupToken='';const d=await bridge.apiPost('cleanup-run',{confirmation:token});$('cleanupStatus').textContent=cleanupSummary(d.status)});
+$('cleanupPlan').onclick=()=>busy($('cleanupPlan'),async()=>{
+  cleanupToken='';
+  $('cleanupRun').disabled=true;
+  const d=await bridge.apiPost('cleanup-plan',{});
+  cleanupToken=d.confirmation;
+  $('cleanupRun').disabled=false;
+  $('cleanupStatus').textContent=t('cleanup_warning','即将删除已登记的过期文件。');
+});
+$('cleanupRun').onclick=()=>busy($('cleanupRun'),async()=>{
+  $('cleanupPlan').disabled=true;
+  try{
+    const d=await bridge.apiPost('cleanup-run',{confirmation:cleanupToken});
+    cleanupToken='';
+    $('cleanupStatus').textContent=cleanupSummary(d.status);
+  }catch(error){
+    if(!operationIsBusy(error)){
+      cleanupToken='';
+      $('cleanupStatus').textContent=t('cleanup_plan_again','请重新发起清理并确认后再试。');
+    }
+    throw error;
+  }finally{
+    $('cleanupPlan').disabled=false;
+  }
+});
 bridge.ready().then(async()=>{
   const labels={
     pageTitle:['title','翻译 TTS 控制台'],intro:['intro','常规设置请在插件配置页保存；重载 AstrBot 后会生成新的调用配置快照。'],

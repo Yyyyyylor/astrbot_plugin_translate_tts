@@ -15,6 +15,7 @@ from .diagnostics import (
     proxy_environment,
 )
 from .emotion import EMOTIONS, TranslationResult
+from .file_cleanup import RegisteredAudio
 from .fish_emotions import (
     FISH_S2_DIRECTION_EXAMPLES,
     allowed_fish_cues,
@@ -200,9 +201,10 @@ class TranslationService:
     def context(self) -> TranslationContext:
         return self._context
 
-    async def register_audio(self, value: Any) -> None:
+    async def register_audio(self, value: Any) -> RegisteredAudio | None:
         if self.audio_registry is not None:
-            await self.audio_registry.register(value)
+            return await self.audio_registry.register(value)
+        return None
 
     def _emit(self, event: str, scope: TranslationScope, **fields: Any) -> None:
         if self.diagnostics is not None:

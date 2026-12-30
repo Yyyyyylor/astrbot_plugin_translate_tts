@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from .config import TranslationSettings
 from .emotion import TranslationResult
+from .file_cleanup import RegisteredAudio
 
 
 @dataclass(slots=True)
@@ -27,6 +28,7 @@ class ConversionEntry:
     adapter: str = "plain"
     diagnostic: str = ""
     audio_result: Any = None
+    registered_audio: RegisteredAudio | None = None
     started_monotonic: float = field(default_factory=time.monotonic)
 
     @property

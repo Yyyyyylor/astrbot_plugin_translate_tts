@@ -73,17 +73,19 @@ def _urls(text: str, mode: str, replacement: str) -> str:
         return text
 
     def replace(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        suffix = ""
-        while raw and raw[-1] in ".,;:!?，。；：！？":
-            suffix = raw[-1] + suffix
-            raw = raw[:-1]
+        original = match.group(0)
+        raw = original.rstrip(".,;:!?，。；：！？")
+        suffix = original[len(raw) :]
         if mode == "skip":
             value = ""
         elif mode == "replace":
             value = replacement.strip()
         else:
-            value = urlsplit(raw).hostname or ""
+            try:
+                value = urlsplit(raw).hostname or ""
+            except ValueError:
+                # A malformed host has no safe domain to read aloud.
+                value = ""
         return value + suffix
 
     return _URL.sub(replace, text)

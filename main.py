@@ -4,7 +4,7 @@ import asyncio
 import json
 import secrets
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger
@@ -18,7 +18,7 @@ from .compat.proactive_chat import ProactiveChatAdapter
 from .config import ConfigurationError, TranslationSettings
 from .diagnostics import DiagnosticRecorder
 from .emotion import EMOTIONS
-from .file_cleanup import AudioFileRegistry, CleanupScheduler
+from .file_cleanup import AudioFileRegistry, CleanupScheduler, RegisteredAudio
 from .preprocess import preprocess_text
 from .scope import TranslationScope, current_translation_scope
 from .translation import TranslationService
@@ -32,6 +32,14 @@ _permission_type = getattr(
 _admin = getattr(getattr(filter, "PermissionType", object), "ADMIN", None)
 
 
+class PreviewBusy(RuntimeError):
+    """The confirmation can be retried when the current operation finishes."""
+
+
+class ConfirmationError(PermissionError):
+    """The confirmation does not authorize the requested operation."""
+
+
 class TranslateTTSPlugin(Star):
     """Translate only text already selected for TTS by upstream pipelines."""
 
@@ -40,7 +48,7 @@ class TranslateTTSPlugin(Star):
         self.config = config
         self._operation_lock = asyncio.Lock()
         self._confirmations: dict[str, tuple[float, str, dict]] = {}
-        self._downloads: dict[str, tuple[float, str, str]] = {}
+        self._downloads: dict[str, tuple[float, str, RegisteredAudio]] = {}
         self._preview_task: asyncio.Task | None = None
         self.audio_registry = None
         self.cleanup_scheduler = None
@@ -297,7 +305,11 @@ class TranslateTTSPlugin(Star):
             proxy = TranslatedTTSProviderProxy(
                 provider, scope, self.translation_service, lambda: True
             )
-            return await proxy.get_audio(text)
+            audio = await proxy.get_audio(text)
+            registered = (
+                scope.conversions[-1].registered_audio if scope.conversions else None
+            )
+            return audio, registered
         finally:
             scope.deactivate()
             current_translation_scope.reset(token)
@@ -313,11 +325,31 @@ class TranslateTTSPlugin(Star):
         self._confirmations[token] = (now + 120, username, payload)
         return token
 
-    def _consume_confirmation(self, token: str, username: str) -> dict:
-        item = self._confirmations.pop(token, None)
+    def _consume_confirmation(self, token: str, username: str, operation: str) -> dict:
+        item = self._confirmations.get(token)
         if item is None or item[0] < time.monotonic() or item[1] != username:
-            raise PermissionError("confirmation is missing or expired")
+            raise ConfirmationError("confirmation is missing or expired")
+        if item[2].get("operation") != operation:
+            raise ConfirmationError("confirmation operation mismatch")
+        del self._confirmations[token]
         return item[2]
+
+    async def _run_confirmed_preview(self, token: str, username: str):
+        if self._operation_lock.locked():
+            raise PreviewBusy("operation already running")
+        async with self._operation_lock:
+            preview = self._consume_confirmation(token, username, "preview")
+            async with asyncio.timeout(120):
+                self._preview_task = asyncio.create_task(
+                    self._generate_preview(preview)
+                )
+                try:
+                    return await self._preview_task
+                finally:
+                    self._preview_task = None
+
+    def _cancel_preview(self) -> bool:
+        return self._preview_task is not None and self._preview_task.cancel()
 
     def _register_web_apis(self) -> None:
         register = getattr(self.context, "register_web_api", None)
@@ -479,27 +511,26 @@ class TranslateTTSPlugin(Star):
         payload = await web.request.json({})
         if not isinstance(payload, dict):
             return web.error_response("request body must be an object", status_code=400)
-        try:
-            confirmed = self._consume_confirmation(
-                str(payload.get("confirmation", "")), username
-            )
-        except PermissionError as exc:
-            return web.error_response(str(exc), status_code=403)
-        if confirmed.get("operation") != "cleanup":
-            return web.error_response(
-                "confirmation operation mismatch", status_code=403
-            )
         if self.audio_registry is None:
             return web.error_response("file registry unavailable", status_code=503)
         if self._operation_lock.locked():
             return web.error_response("operation already running", status_code=409)
         async with self._operation_lock:
-            result = await self.audio_registry.cleanup(
-                self.settings.tts_file_retention_days
-            )
+            try:
+                self._consume_confirmation(
+                    str(payload.get("confirmation", "")), username, "cleanup"
+                )
+            except ConfirmationError as exc:
+                return web.error_response(str(exc), status_code=403)
+            try:
+                result = await self.audio_registry.cleanup(
+                    self.settings.tts_file_retention_days
+                )
+            except OSError:
+                return web.error_response("file registry unavailable", status_code=503)
         return web.json_response(
             {
-                "result": result,
+                "result": asdict(result),
                 "status": self.audio_registry.status(
                     self.settings.cleanup_check_period
                 ),
@@ -525,10 +556,16 @@ class TranslateTTSPlugin(Star):
             provider = self._preview_provider(str(payload.get("provider_id", "")))
         except ValueError as exc:
             return web.error_response(str(exc), status_code=400)
+        info = self._provider_info(provider)
+        if not info["id"]:
+            return web.error_response(
+                "TTS provider has no instance ID", status_code=400
+            )
+        payload["provider_id"] = info["id"]
         return web.json_response(
             {
                 "confirmation": self._issue_confirmation(username, payload),
-                "provider": self._provider_info(provider),
+                "provider": info,
                 "warning": "Real synthesis may consume provider quota.",
             }
         )
@@ -545,34 +582,22 @@ class TranslateTTSPlugin(Star):
         if not isinstance(payload, dict):
             return web.error_response("request body must be an object", status_code=400)
         try:
-            preview = self._consume_confirmation(
+            _, registered = await self._run_confirmed_preview(
                 str(payload.get("confirmation", "")), username
             )
-        except PermissionError as exc:
+        except ConfirmationError as exc:
             return web.error_response(str(exc), status_code=403)
-        if preview.get("operation") != "preview":
-            return web.error_response(
-                "confirmation operation mismatch", status_code=403
-            )
-        if self._operation_lock.locked():
-            return web.error_response("operation already running", status_code=409)
-        try:
-            async with self._operation_lock, asyncio.timeout(120):
-                self._preview_task = asyncio.create_task(
-                    self._generate_preview(preview)
-                )
-                audio = await self._preview_task
+        except PreviewBusy as exc:
+            return web.error_response(str(exc), status_code=409)
         except TimeoutError:
             return web.error_response("preview timed out", status_code=504)
         except ValueError as exc:
             return web.error_response(str(exc), status_code=400)
         except asyncio.CancelledError:
             return web.error_response("preview cancelled", status_code=409)
-        finally:
-            self._preview_task = None
         path = (
-            self.audio_registry.resolve_registered(audio)
-            if self.audio_registry
+            self.audio_registry.resolve_registered(registered)
+            if self.audio_registry and registered is not None
             else None
         )
         if path is None:
@@ -586,7 +611,7 @@ class TranslateTTSPlugin(Star):
         }
         if len(self._downloads) >= 128:
             self._downloads.pop(next(iter(self._downloads)))
-        self._downloads[download] = (now + 300, username, str(path))
+        self._downloads[download] = (now + 300, username, registered)
         return web.json_response({"download": download})
 
     async def _web_preview_cancel(self):
@@ -596,10 +621,7 @@ class TranslateTTSPlugin(Star):
             return web.error_response(
                 "administrator authentication required", status_code=403
             )
-        if self._preview_task is None or self._preview_task.done():
-            return web.json_response({"cancelled": False})
-        self._preview_task.cancel()
-        return web.json_response({"cancelled": True})
+        return web.json_response({"cancelled": self._cancel_preview()})
 
     async def _web_preview_download(self):
         from astrbot.api import web
@@ -610,9 +632,10 @@ class TranslateTTSPlugin(Star):
                 "administrator authentication required", status_code=403
             )
         token = str(web.request.query.get("token", ""))
-        item = self._downloads.pop(token, None)
+        item = self._downloads.get(token)
         if item is None or item[0] < time.monotonic() or item[1] != username:
             return web.error_response("download is missing or expired", status_code=403)
+        del self._downloads[token]
         path = (
             self.audio_registry.resolve_registered(item[2])
             if self.audio_registry
@@ -659,34 +682,29 @@ class TranslateTTSPlugin(Star):
     @_command("tts_preview_confirm")
     async def tts_preview_confirm(self, event, token: str):
         """Run a confirmed preview through the formal isolated provider path."""
-        if self._operation_lock.locked():
+        try:
+            audio, _ = await self._run_confirmed_preview(
+                token, str(event.get_sender_id())
+            )
+        except PreviewBusy:
             yield event.plain_result("Another Translate TTS operation is running.")
             return
-        try:
-            payload = self._consume_confirmation(token, str(event.get_sender_id()))
-            if payload.get("operation") != "preview":
-                raise PermissionError("confirmation operation mismatch")
-            async with self._operation_lock, asyncio.timeout(120):
-                self._preview_task = asyncio.create_task(
-                    self._generate_preview(payload)
-                )
-                audio = await self._preview_task
         except (PermissionError, TimeoutError, ValueError) as exc:
             yield event.plain_result(f"TTS preview failed: {type(exc).__name__}")
             return
         except asyncio.CancelledError:
             yield event.plain_result("TTS preview cancelled.")
             return
-        finally:
-            self._preview_task = None
+        if not audio:
+            yield event.plain_result("TTS preview failed: no audio returned.")
+            return
         yield event.plain_result(f"TTS preview generated: {audio}")
 
     @_permission_type(_admin)
     @_command("tts_preview_cancel")
     async def tts_preview_cancel(self, event):
         """Cancel the current administrator preview without starting a fallback."""
-        if self._preview_task is None or self._preview_task.done():
+        if not self._cancel_preview():
             yield event.plain_result("No TTS preview is running.")
             return
-        self._preview_task.cancel()
         yield event.plain_result("TTS preview cancellation requested.")

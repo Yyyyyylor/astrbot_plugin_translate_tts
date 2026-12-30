@@ -139,6 +139,9 @@ async def probe_fenced_translation(stage, context, provider, adapter) -> None:
     from astrbot.core.provider.entities import ProviderType
     from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
 
+    assert Path(inspect.getfile(ProviderOpenAIOfficial)).resolve() == (
+        ASTRBOT_APP / "astrbot/core/provider/sources/openai_source.py"
+    )
     requests = []
 
     def respond(request):
@@ -214,14 +217,17 @@ async def main() -> None:
         "4.29.1": "24ACFF446A409640B592129BB047111EAC4D23B6C9383D96664EFBD0525231F6",
         "4.29.4": "24ACFF446A409640B592129BB047111EAC4D23B6C9383D96664EFBD0525231F6",
         "4.30.3": "7918EFD5A86B9E5B77E3BEF066BF3B41EA6AD07EE86086E9DBA376507DA30C14",
+        "4.30.5": "7918EFD5A86B9E5B77E3BEF066BF3B41EA6AD07EE86086E9DBA376507DA30C14",
     }
     assert astrbot.__version__ in stage_hashes, astrbot.__version__
-    uses_effective_config = astrbot.__version__ == "4.30.3"
-    stage_path = Path(inspect.getsourcefile(ResultDecorateStage) or "")
+    uses_effective_config = astrbot.__version__ in {"4.30.3", "4.30.5"}
+    stage_path = Path(inspect.getfile(ResultDecorateStage)).resolve()
+    assert stage_path == ASTRBOT_APP / "astrbot/core/pipeline/result_decorate/stage.py"
     # Existing baselines fingerprint Windows checkout bytes. New baselines use
     # Git's LF content so a fresh checkout works on either operating system.
     stage_bytes = stage_path.read_bytes()
-    context_path = Path(inspect.getsourcefile(Context) or "")
+    context_path = Path(inspect.getfile(Context)).resolve()
+    assert context_path == ASTRBOT_APP / "astrbot/core/star/context.py"
     context_bytes = context_path.read_bytes()
     if astrbot.__version__ not in {"4.27.5", "4.28.1", "4.28.2"}:
         stage_bytes = stage_bytes.replace(b"\r\n", b"\n")
@@ -233,6 +239,7 @@ async def main() -> None:
         "4.29.1": "10F5F5DD40491564EE196854ABB5F6A4E4E6FC46A6C5E62E29935E2C53B6294F",
         "4.29.4": "314E7C1BD8E5BC86B6D15AD450866A2E7828CD4E51BB267670CB4642431FAC2D",
         "4.30.3": "FF84E632D4113A72ACF6587882D55631999A5D3DC8AE355B7D886C13235FFA3D",
+        "4.30.5": "40CF2A4BF4E563BE301B00284B8C7E20F15EC9689F30066ECF4ECD003D47BCAB",
     }
     assert context_sha256 == context_hashes.get(
         astrbot.__version__,
@@ -275,8 +282,9 @@ async def main() -> None:
         tts_provider_insts=[provider],
     )
     adapter = install_astrbot_4_27_adapter(plugin, translation, Logger())
-    assert adapter.status.version == astrbot.__version__
     try:
+        assert adapter.active and adapter.status.version == astrbot.__version__
+        assert (adapter.session_plugin_manager is None) == uses_effective_config
         config = {
             "provider_tts_settings": {
                 "enable": True,
@@ -424,17 +432,18 @@ async def main() -> None:
                     scenarios += 1
 
         assert getter_calls
-        if astrbot.__version__ in {"4.29.4", "4.30.3"}:
+        if uses_effective_config or astrbot.__version__ == "4.29.4":
             tts_settings["enable"] = True
             await probe_fenced_translation(stage, context, provider, adapter)
             scenarios += 1
-        print(
-            f"AstrBot {astrbot.__version__} real stage/getter: PASS ({scenarios} scenarios; "
-            f"stage SHA256 {stage_sha256}; context SHA256 {context_sha256})"
-        )
     finally:
         adapter.close()
         assert Context.get_using_tts_provider_async is real_getter
+    print(
+        f"AstrBot {astrbot.__version__} real stage/getter: PASS ({scenarios} scenarios; "
+        f"stage SHA256 {stage_sha256}; context SHA256 {context_sha256})"
+    )
+    print(f"Source checkout: {ASTRBOT_APP}")
 
 
 if __name__ == "__main__":

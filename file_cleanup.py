@@ -10,9 +10,16 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 logger = logging.getLogger("astrbot")
+
+
+@dataclass(frozen=True, slots=True)
+class RegisteredAudio:
+    """Keep a preview bound to the file seen at synthesis time."""
+
+    path: Path
+    identity: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,38 +35,57 @@ class AudioFileRegistry:
         self.manifest = manifest
         self.allowed_roots = tuple(root.resolve() for root in allowed_roots)
         self._lock = asyncio.Lock()
-        self._active: set[str] = set()
         self.last_result: CleanupResult | None = None
 
     def _safe_file(self, value: Any) -> Path | None:
         if not isinstance(value, (str, os.PathLike)):
             return None
         raw = os.fspath(value)
-        if urlsplit(raw).scheme.lower() in {"http", "https"}:
+        if not isinstance(raw, str) or raw.lower().startswith(("http:", "https:")):
             return None
         candidate = Path(raw)
         try:
             if candidate.is_symlink() or not candidate.is_file():
                 return None
             resolved = candidate.resolve(strict=True)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             return None
         if not any(resolved.is_relative_to(root) for root in self.allowed_roots):
             return None
         return resolved
 
-    def _read(self) -> dict[str, float]:
+    @staticmethod
+    def _file_identity(stat: os.stat_result) -> tuple[int, ...]:
+        return (
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+        )
+
+    @classmethod
+    def _registered_at(cls, record: Any, stat: os.stat_result) -> float | None:
+        created = record.get("registered_at") if isinstance(record, dict) else record
+        if type(created) not in (int, float) or not 0 <= created < float("inf"):
+            return None
+        if isinstance(record, dict):
+            if record.get("identity") != list(cls._file_identity(stat)):
+                return None
+        elif max(stat.st_mtime, stat.st_ctime) > created:
+            # Legacy manifests only recorded the time of registration.
+            return None
+        return created
+
+    def _read(self) -> dict[str, Any]:
         try:
             payload = json.loads(self.manifest.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return {}
-        return {
-            str(path): float(created)
-            for path, created in payload.get("files", {}).items()
-            if isinstance(path, str) and isinstance(created, (int, float))
-        }
+        files = payload.get("files") if isinstance(payload, dict) else None
+        return files if isinstance(files, dict) else {}
 
-    def _write(self, files: dict[str, float]) -> None:
+    def _write(self, files: dict[str, Any]) -> None:
         self.manifest.parent.mkdir(parents=True, exist_ok=True)
         temp = self.manifest.with_suffix(".tmp")
         temp.write_text(
@@ -67,21 +93,33 @@ class AudioFileRegistry:
         )
         os.replace(temp, self.manifest)
 
-    async def register(self, value: Any) -> Path | None:
+    async def register(self, value: Any) -> RegisteredAudio | None:
         path = self._safe_file(value)
         if path is None:
             return None
         async with self._lock:
             files = self._read()
-            files[str(path)] = datetime.now(UTC).timestamp()
+            identity = self._file_identity(path.stat())
+            files[str(path)] = {
+                "identity": identity,
+                "registered_at": datetime.now(UTC).timestamp(),
+            }
             self._write(files)
-        return path
+        return RegisteredAudio(path, identity)
 
     def resolve_registered(self, value: Any) -> Path | None:
-        path = self._safe_file(value)
-        if path is None or str(path) not in self._read():
+        receipt = value if isinstance(value, RegisteredAudio) else None
+        path = self._safe_file(receipt.path if receipt else value)
+        if path is None:
             return None
-        return path
+        try:
+            record = self._read().get(str(path))
+            stat = path.stat()
+            if receipt and receipt.identity != self._file_identity(stat):
+                return None
+            return path if self._registered_at(record, stat) is not None else None
+        except OSError:
+            return None
 
     async def cleanup(
         self, retention_days: int, *, now: datetime | None = None
@@ -92,29 +130,31 @@ class AudioFileRegistry:
         errors: set[str] = set()
         async with self._lock:
             files = self._read()
-            retained: dict[str, float] = {}
-            for raw, created in files.items():
+            retained: dict[str, Any] = {}
+            for raw, record in files.items():
                 path = self._safe_file(raw)
-                if path is None:
+                if path is None or str(path) != raw:
                     continue
                 try:
-                    freshest = max(created, path.stat().st_mtime)
+                    stat = path.stat()
                 except OSError as exc:
                     errors.add(type(exc).__name__)
-                    retained[raw] = created
+                    retained[raw] = record
                     continue
-                if freshest > cutoff or raw in self._active:
-                    retained[raw] = created
+                created = self._registered_at(record, stat)
+                if created is None:
+                    continue
+                if max(created, stat.st_mtime) > cutoff:
+                    retained[raw] = record
                     continue
                 try:
-                    size = path.stat().st_size
                     path.unlink()
                 except OSError as exc:
                     errors.add(type(exc).__name__)
-                    retained[raw] = created
+                    retained[raw] = record
                 else:
                     deleted += 1
-                    released += size
+                    released += stat.st_size
             self._write(retained)
         result = CleanupResult(
             current.isoformat(), deleted, released, tuple(sorted(errors))
@@ -157,13 +197,16 @@ class CleanupScheduler:
             self._task = asyncio.create_task(self._run(), name="translate-tts-cleanup")
 
     async def _run(self) -> None:
-        await self.registry.cleanup(self.retention_days)
-        if self.period == "startup":
-            return
-        seconds = {"12h": 43200, "daily": 86400, "weekly": 604800}[self.period]
         while True:
-            await asyncio.sleep(seconds)
-            await self.registry.cleanup(self.retention_days)
+            try:
+                await self.registry.cleanup(self.retention_days)
+            except OSError as exc:
+                logger.warning("Translate TTS cleanup failed: %s", type(exc).__name__)
+            if self.period == "startup":
+                return
+            await asyncio.sleep(
+                {"12h": 43200, "daily": 86400, "weekly": 604800}[self.period]
+            )
 
     async def stop(self) -> None:
         if self._task is None:

@@ -10,13 +10,13 @@ Translate TTS 只改写“原有 AstrBot 链路已经决定送入 TTS”的文�
 
 | 组件 | 支持基线 | 当前证据 |
 | --- | --- | --- |
-| AstrBot | v1.6.0 支持 `>=4.27.5,<4.31`，核对 4.27.5、4.28.1、4.28.2、4.29.1、4.29.4、4.30.3 | 固定源码探针使用模拟 HTTP 和 TTS，离线验证 4.30.3 的装饰阶段、会话配置、Context 和 OpenAI 兼容适配器 |
+| AstrBot | v1.6.1 支持 `>=4.27.5,<4.31`，核对 4.27.5、4.28.1、4.28.2、4.29.1、4.29.4、4.30.3、4.30.5 | 4.30.5 固定源码探针使用模拟 HTTP 和 TTS，离线验证真实装饰阶段、会话生效配置、Context 和 OpenAI 兼容适配器 |
 | 平台 | `qq_official` | 本机配置快照中只有一个已启用的 `qq_official` 平台；尚未验证真实 QQ 送达和播放 |
 | 回答模式 | 非流式 | 已做单元测试；流式结果会主动透传 |
 | `astrbot_plugin_proactive_chat` | 仅 v1.2.5；参考 commit `d1203524f29be248a4975bac1f7586e9557434ee` | 本机磁盘源码全部匹配固定指纹；当前没有可核验的已加载运行实例 |
 | `astrbot_plugin_proactive_chat` | 仅 v1.2.6；调研 commit `635fc18eeb84e3c7b58661425359244552286835` | 使用假翻译、TTS 和投递接口离线执行上游发送方法；真实送达与播放尚未验证 |
 | `astrbot_plugin_private_companion` | 仅 v6.6.2；调研 commit `2313fd12e1bd9b72f6db9aca17cde4359102341e` | 仅完成离线契约测试；已加载源码、平台送达与播放均未核验 |
-| LLM/TTS provider | AstrBot 已配置实例；Fish、ElevenLabs v3、MiniMax Speech 02/2.6、白名单内的 Gemini TTS 型号（含 `gemini-3.8-flash-tts`）支持情感适配 | 最新离线探针使用模拟 transport 和 SDK 客户端核对 4.30.3 provider 参数；尚未真实合成和试听 |
+| LLM/TTS provider | AstrBot 已配置实例；Fish、ElevenLabs v3、MiniMax Speech 02/2.6、白名单内的 Gemini TTS 型号（含 `gemini-3.8-flash-tts`）支持情感适配 | 4.30.5 离线探针使用模拟传输层和 SDK 客户端核对四个真实 TTS provider 类；尚未真实合成和试听 |
 
 精确运行状态、源码探针和真实环境验收清单见[兼容性与诊断](docs/compatibility.md)。
 
@@ -26,7 +26,7 @@ v1.4.2 支持 AstrBot 4.28.1/4.28.2，最低版本仍为 4.27.5；普通链路�
 
 v1.5.1 支持 AstrBot 4.29.4，保留 4.27.5 最低要求和已有主动消息适配。开启情感后，LLM 若用单个代码围栏包裹有效的翻译 JSON，插件现在能解析译文并交给 TTS。真实宿主与平台联调尚未进行。
 
-v1.6.0 支持 AstrBot 4.30.3。普通回复适配器在 4.30 上按会话生效配置判断插件是否启用，在旧版本上沿用原有会话门禁。
+v1.6.1 在既有版本范围内验证了 AstrBot 4.30.5。普通回复适配器在 4.30 上按会话生效配置判断插件是否启用，在旧版本上沿用原有会话门禁。AstrBot 4.30.5 的 Fish 默认型号为 `s3-pro`；Translate TTS 自身的 Fish 请求仍默认使用 `s2.1-pro-free`，宿主原生 Fish 调用继续使用宿主型号。
 
 原始本机检查是 2026-09-06 的离线快照：未发现 AstrBot/Python/uvicorn 后端进程，Translate TTS 也尚未安装到实际插件目录。因此，它不能证明运行时包装已启用，更不能证明 QQ、模型或 TTS 的实际行为。
 
@@ -47,7 +47,7 @@ v1.6.0 支持 AstrBot 4.30.3。普通回复适配器在 4.30 上按会话生效�
 
 ## 安装
 
-1. 下载 [v1.6.0 安装 ZIP](https://github.com/Yyyyyylor/astrbot_plugin_translate_tts/releases/download/v1.6.0/astrbot_plugin_translate_tts-1.6.0.zip)。
+1. 下载 [v1.6.1 安装 ZIP](https://github.com/Yyyyyylor/astrbot_plugin_translate_tts/releases/download/v1.6.1/astrbot_plugin_translate_tts-1.6.1.zip)。
 2. 在 AstrBot WebUI 的插件管理器中安装该 ZIP，或将 ZIP 根目录中的文件解压到 `AstrBot/data/plugins/astrbot_plugin_translate_tts`。
 3. 不要把本开发工作区中的 `data`、`temp`、缓存、数据库或配置产物复制到生产环境；文档和测试文件不是运行必需项。
 4. 启动 AstrBot，或在 **WebUI > 插件** 中重载。
@@ -65,9 +65,11 @@ v1.6.0 支持 AstrBot 4.30.3。普通回复适配器在 4.30 上按会话生效�
 
 **翻译 TTS 控制台** 插件 Page 承载 Schema 不能安全表达的操作：分别恢复翻译/情感默认提示词、只做本地处理的预处理预览、清理状态、二次确认的立即清理，以及管理员认证的 TTS 试听。页面初始渲染、按钮、状态、情感选项、提供商摘要与诊断摘要均已完整汉化，同时保留随 AstrBot WebUI 语言切换的英文资源。试听第一步只显示提供商类型、实例 ID、模型、音色、目标语言、情感控制方式和可能产生费用的提示；第二次确认后才合成。页面支持取消和短时认证下载。聊天管理员也可使用 `/tts_preview [文本]`，随后执行 `/tts_preview_confirm <令牌>`，或用 `/tts_preview_cancel` 取消。
 
+修改试听输入后需重新确认。确认会锁定页面所示的 provider 实例 ID，下载仅适用于该次试听登记的本地文件。不翻译的试听若已直接发送原文且未应用动态语音控制，合成失败后不会重复请求。
+
 预处理始终保留未经处理的原文，用于界面显示和原文 TTS 回退。预处理结果为空时，不调用翻译或新增 TTS。连续性只保存在当前 `TranslationScope`，支持 `off`、`conservative`、`allow_transition`、`fixed_first`，并可设置 neutral 继承及最大分段数；原文回退和第二次合成始终使用不带动态情感的原文。
 
-自动清理默认关闭；启用后的默认保留期为 30 天。只有本插件真实返回、位于 AstrBot 临时目录且写入私有清单的本地音频才可能被删除。HTTP URL、目录、符号链接、未登记文件、目录外文件和刚登记文件都会被排除；清理仅逐个删除目标文件，绝不递归清空共享目录。
+自动清理默认关闭；启用后的默认保留期为 30 天。只有本插件返回、位于 AstrBot 临时目录且登记后未变更的本地音频才可能被删除。HTTP URL、目录、符号链接、未登记文件、目录外文件和刚登记文件都会被排除。登记失败时，已合成的音频仍可送达聊天；清理仅逐个删除目标文件，绝不递归清空共享目录。
 
 如需让翻译 LLM 跳过动作描写，请同时打开**启用文本预处理**和**翻译时忽略括号内容**（`ignore_parenthesized_text`，默认关闭）。翻译输入会去掉成对的半角和全角圆括号及其中的内容。例如，`（撩头发）谁要你关心了` 只将 `谁要你关心了` 送去翻译，聊天仍显示完整原文。
 

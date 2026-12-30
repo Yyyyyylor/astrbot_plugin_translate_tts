@@ -7,9 +7,11 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from translate_tts.admin import is_dashboard_admin
 from translate_tts.config import ConfigurationError, TranslationSettings
+from translate_tts.diagnostics import DiagnosticRecorder
 from translate_tts.emotion import TranslationResult
 from translate_tts.file_cleanup import AudioFileRegistry, CleanupScheduler
 from translate_tts.preprocess import preprocess_text
@@ -108,6 +110,14 @@ class PreprocessingTests(unittest.TestCase):
     def settings(self, **overrides):
         return TranslationSettings.from_mapping(
             {"preprocessing_enabled": True, **overrides}
+        )
+
+    def test_invalid_url_host_does_not_interrupt_domain_preprocessing(self):
+        self.assertEqual(
+            preprocess_text(
+                "Read https://[bad/path! next", self.settings(url_mode="domain")
+            ),
+            "Read ! next",
         )
 
     def test_explicit_rules_preserve_parentheses(self):
@@ -226,6 +236,61 @@ class ContinuityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FileCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_registration_failure_returns_audio_without_authorizing_download_or_cleanup(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "ready.wav"
+            audio.write_bytes(b"audio")
+            registry = AudioFileRegistry(root / "manifest.json", [root])
+            await registry.register(audio)
+            self.assertEqual(registry.resolve_registered(audio), audio)
+            diagnostics = DiagnosticRecorder(Mock())
+            service = TranslationService(
+                PromptContext(), audio_registry=registry, diagnostics=diagnostics
+            )
+            spoken = []
+
+            async def get_audio(text):
+                spoken.append(text)
+                audio.write_bytes(text.encode())
+                return str(audio)
+
+            provider = SimpleNamespace(get_audio=get_audio)
+            with patch.object(registry, "_write", side_effect=PermissionError):
+                for provider_id in ("", "missing"):
+                    current = scope(
+                        TranslationSettings.from_mapping(
+                            {"tts_provider_id": provider_id, "emotion_enabled": False}
+                        )
+                    )
+                    token = current_translation_scope.set(current)
+                    try:
+                        proxy = TranslatedTTSProviderProxy(
+                            provider, current, service, lambda: True
+                        )
+                        self.assertEqual(await proxy.get_audio("original"), str(audio))
+                        self.assertIsNone(current.conversions[-1].registered_audio)
+                    finally:
+                        current_translation_scope.reset(token)
+
+            self.assertEqual(spoken, ["translated", "original"])
+            failures = [
+                event
+                for event in diagnostics.snapshot()["recent_events"]
+                if event["event"] == "audio_registration_failed"
+            ]
+            self.assertEqual(len(failures), 2)
+            self.assertIn("PermissionError", failures[0]["exception_types"])
+            registry = AudioFileRegistry(registry.manifest, [root])
+            self.assertIsNone(registry.resolve_registered(audio))
+            result = await registry.cleanup(
+                1, now=datetime.now(UTC) + timedelta(days=2)
+            )
+            self.assertEqual(result.deleted_files, 0)
+            self.assertTrue(audio.is_file())
+
     async def test_only_registered_real_in_root_non_symlink_files_are_deleted(self):
         with (
             tempfile.TemporaryDirectory() as root_raw,
@@ -242,14 +307,60 @@ class FileCleanupTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(await registry.register(registered))
             self.assertIsNone(await registry.register("https://example.com/a.wav"))
             self.assertIsNone(await registry.register(outside_file))
-            old = (datetime.now(UTC) - timedelta(days=3)).timestamp()
-            os.utime(registered, (old, old))
-            registry._write({str(registered.resolve()): old})
-            result = await registry.cleanup(1)
+            result = await registry.cleanup(
+                1, now=datetime.now(UTC) + timedelta(days=2)
+            )
             self.assertEqual((result.deleted_files, result.released_bytes), (1, 3))
             self.assertFalse(registered.exists())
             self.assertTrue(unregistered.exists())
             self.assertTrue(outside_file.exists())
+
+    async def test_legacy_manifest_keeps_unchanged_files_and_rejects_newer_contents(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unchanged = root / "unchanged.wav"
+            reused = root / "reused.wav"
+            unchanged.touch()
+            reused.touch()
+            registry = AudioFileRegistry(root / "manifest.json", [root])
+            registered = max(
+                unchanged.stat().st_ctime,
+                reused.stat().st_ctime,
+                datetime.now(UTC).timestamp(),
+            )
+            registry._write({str(unchanged): registered, str(reused): registered})
+            reused.write_bytes(b"new")
+            os.utime(reused, (registered + 1, registered + 1))
+            self.assertEqual(registry.resolve_registered(unchanged), unchanged)
+            self.assertIsNone(registry.resolve_registered(reused))
+            await registry.cleanup(1, now=datetime.now(UTC) + timedelta(days=2))
+            self.assertFalse(unchanged.exists())
+            self.assertTrue(reused.exists())
+
+    async def test_bad_manifest_shape_and_invalid_paths_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "keep.wav"
+            audio.touch()
+            registry = AudioFileRegistry(root / "manifest.json", [root])
+            for text in ("[]", '{"files":[]}', '{"files":{"https://[":0}}'):
+                registry.manifest.write_text(text, encoding="utf-8")
+                self.assertIsNone(registry.resolve_registered(audio))
+                self.assertEqual((await registry.cleanup(1)).deleted_files, 0)
+            self.assertTrue(audio.exists())
+
+    async def test_scheduler_survives_manifest_io_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry = AudioFileRegistry(root / "manifest.json", [root])
+            scheduler = CleanupScheduler(registry, 30, "weekly")
+            with patch.object(registry, "_read", side_effect=PermissionError):
+                scheduler.start()
+                await asyncio.sleep(0)
+                self.assertFalse(scheduler._task.done())
+                await scheduler.stop()
 
     async def test_scheduler_cancels_cleanly(self):
         with tempfile.TemporaryDirectory() as root_raw:

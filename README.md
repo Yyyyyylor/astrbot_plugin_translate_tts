@@ -10,13 +10,13 @@ The plugin does **not** add speech triggers, replace the chat response, mutate s
 
 | Component | Supported baseline | Current evidence |
 | --- | --- | --- |
-| AstrBot | `>=4.27.5,<4.31` with v1.6.0; inspected 4.27.5, 4.28.1, 4.28.2, 4.29.1, 4.29.4, and 4.30.3 | Pinned-source probes exercise the real decoration stage, effective session settings, Context and OpenAI-compatible adapter with mock HTTP and TTS on 4.30.3 |
+| AstrBot | `>=4.27.5,<4.31` with v1.6.1; inspected 4.27.5, 4.28.1, 4.28.2, 4.29.1, 4.29.4, 4.30.3, and 4.30.5 | The 4.30.5 pinned-source probe exercises the real decoration stage, effective session settings, Context, and OpenAI-compatible adapter with mock HTTP and TTS |
 | Platform | `qq_official` | The local configuration snapshot contains one enabled `qq_official` platform; live QQ delivery and playback have not been tested |
 | Reply mode | Non-streaming | Unit tested; streaming results intentionally pass through |
 | `astrbot_plugin_proactive_chat` | Exactly v1.2.5; reference commit `d1203524f29be248a4975bac1f7586e9557434ee` | The local on-disk source matches all pinned fingerprints; no loaded runtime instance was available to inspect |
 | `astrbot_plugin_proactive_chat` | Exactly v1.2.6; inspected commit `635fc18eeb84e3c7b58661425359244552286835` | Upstream sender exercised offline with fake translation, TTS, and delivery; live delivery and playback remain unverified |
 | `astrbot_plugin_private_companion` | Exactly v6.6.2; inspected commit `2313fd12e1bd9b72f6db9aca17cde4359102341e` | Offline contract tests only; loaded source, platform delivery, and playback remain unverified |
-| LLM/TTS providers | Configured AstrBot instances; emotion adapters for Fish, ElevenLabs v3, MiniMax Speech 02/2.6, and allowlisted Gemini TTS models, including `gemini-3.8-flash-tts` | Latest offline probe checks 4.30.3 provider parameters with fake transports/SDK clients; real synthesis and listening remain untested |
+| LLM/TTS providers | Configured AstrBot instances; emotion adapters for Fish, ElevenLabs v3, MiniMax Speech 02/2.6, and allowlisted Gemini TTS models, including `gemini-3.8-flash-tts` | The 4.30.5 offline probe checks four real TTS provider classes with fake transports/SDK clients; real synthesis and listening remain untested |
 
 See [Compatibility and diagnostics](docs/compatibility.md) for exact runtime states, source probes, and the live acceptance checklist.
 
@@ -26,7 +26,7 @@ AstrBot 4.28.1/4.28.2 compatibility is included in v1.4.2; the minimum remains 4
 
 v1.5.1 supports AstrBot 4.29.4 and retains the 4.27.5 minimum and existing proactive adapters. It also fixes original-language fallback when the LLM wraps an otherwise valid emotion-enabled translation in a single JSON code fence. Live host and platform integration remain unverified.
 
-v1.6.0 supports AstrBot 4.30.3. The normal adapter follows AstrBot's effective per-session plugin configuration on 4.30 while retaining the legacy session check on older hosts.
+v1.6.1 verifies AstrBot 4.30.5 within the existing version range. The normal adapter follows AstrBot's effective per-session plugin configuration on 4.30 and uses the legacy session check on older hosts. AstrBot 4.30.5 defaults Fish to `s3-pro`; Translate TTS still defaults its own Fish requests to `s2.1-pro-free` and leaves native Fish calls on the host's model.
 
 The original local inspection is an offline snapshot from 2026-09-06. No AstrBot/Python/uvicorn backend process was observed, and Translate TTS was not installed in the live plugin directory. It therefore proves neither active wrapper status nor actual QQ/model/TTS behavior.
 
@@ -47,7 +47,7 @@ The visible message remains the original-language text; the translation is not d
 
 ## Installation
 
-1. Download the [v1.6.0 installation ZIP](https://github.com/Yyyyyylor/astrbot_plugin_translate_tts/releases/download/v1.6.0/astrbot_plugin_translate_tts-1.6.0.zip).
+1. Download the [v1.6.1 installation ZIP](https://github.com/Yyyyyylor/astrbot_plugin_translate_tts/releases/download/v1.6.1/astrbot_plugin_translate_tts-1.6.1.zip).
 2. In AstrBot WebUI, open the plugin manager and install the downloaded ZIP, or extract its root-level files into `AstrBot/data/plugins/astrbot_plugin_translate_tts`.
 3. Do not copy this checkout's local `data`, `temp`, cache, database, or configuration artifacts into production. Documentation and tests are optional for runtime use.
 4. Start AstrBot, or reload the plugin in **WebUI > Plugins**.
@@ -65,9 +65,11 @@ The native settings panel now exposes custom translation/emotion prompt modes, e
 
 The **Translate TTS Control** Plugin Page supplies the operations that schema fields cannot represent safely: separate prompt reset buttons, preprocessing preview (never calls LLM/TTS), current cleanup status, two-step confirmed manual cleanup, and administrator-authenticated TTS preview. Simplified Chinese is rendered from the first paint for headings, buttons, states, emotion choices, provider summaries, and diagnostics; the English resource remains available through AstrBot's WebUI language selection. Preview first shows provider type, instance ID, model, voice, target language, emotion protocol, and possible-cost status; only its second confirmation performs synthesis. The page supports cancellation and a short-lived authenticated download. Chat administrators can use `/tts_preview [text]`, then `/tts_preview_confirm <token>`, or `/tts_preview_cancel`.
 
+Changing preview inputs requires a new confirmation. The confirmation fixes the shown provider instance ID, and the download is available only for the local file registered by that preview. If an untranslated preview already sent the original text without dynamic controls, a failed synthesis is not repeated.
+
 Preprocessing always keeps the untouched source for UI display and original-language fallback. If preprocessing produces an empty string, no translation or new synthesis is attempted. Continuity lives only in the current `TranslationScope`; modes are `off`, `conservative`, `allow_transition`, and `fixed_first`, with a configurable neutral-inheritance rule and segment cap. Fallback and the second synthesis attempt always use neutral, non-dynamic original text.
 
-Cleanup is off by default and retains files for 30 days when enabled. Only real local audio paths returned through this plugin and recorded in its private manifest are eligible. URLs, directories, symlinks, unregistered files, paths outside AstrBot's temporary directory, and newly registered files are excluded. Cleanup unlinks individual files and never recursively empties a shared directory.
+Cleanup is off by default and retains files for 30 days when enabled. Only unchanged local audio files returned through this plugin and recorded in its private manifest are eligible. URLs, directories, symlinks, unregistered files, paths outside AstrBot's temporary directory, and newly registered files are excluded. If registration fails, already synthesized audio can still be delivered to chat. Cleanup unlinks individual files and never recursively empties a shared directory.
 
 To omit stage directions from the translation LLM, enable both **Enable text preprocessing** and **Ignore parenthesized text when translating** (`ignore_parenthesized_text`, off by default). The rule removes balanced ASCII and fullwidth parentheses and their contents from the translation input. For example, `（撩头发）谁要你关心了` is sent for translation as `谁要你关心了`; the chat still displays the full source.
 

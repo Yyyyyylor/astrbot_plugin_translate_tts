@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from translate_tts.compat.astrbot_4_27 import PLUGIN_NAME, NormalPipelineAdapter
 from translate_tts.config import TranslationSettings
+from translate_tts.diagnostics import DiagnosticRecorder
 from translate_tts.scope import current_translation_scope
 
 
@@ -44,6 +45,7 @@ class Provider:
     def __init__(self):
         self.calls = []
         self.fail_translated = False
+        self.empty_translated = False
         self.block = None
 
     async def get_audio(self, text: str):
@@ -52,6 +54,8 @@ class Provider:
             await self.block.wait()
         if self.fail_translated and text.startswith("訳"):
             raise RuntimeError("unsupported language")
+        if self.empty_translated and text.startswith("訳"):
+            return None
         return f"C:/audio/{len(self.calls)}.wav"
 
 
@@ -214,11 +218,26 @@ class NormalPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.url, "C:/audio/1.wav")
 
     async def test_translated_tts_failure_retries_original_once(self):
-        self.provider.fail_translated = True
-        event = Event([Plain("原文")])
-        await self.run_stage(event)
-        self.assertEqual(self.provider.calls, ["訳:原文", "原文"])
-        self.assertEqual([type(item) for item in event.result.chain], [Record, Plain])
+        for reason in ("translated_tts_error", "translated_tts_empty"):
+            with self.subTest(reason=reason):
+                self.provider.fail_translated = reason == "translated_tts_error"
+                self.provider.empty_translated = reason == "translated_tts_empty"
+                self.provider.calls.clear()
+                self.translation.diagnostics = DiagnosticRecorder(Logger())
+                event = Event([Plain("原文")])
+                await self.run_stage(event)
+                self.assertEqual(self.provider.calls, ["訳:原文", "原文"])
+                self.assertEqual(
+                    [type(item) for item in event.result.chain], [Record, Plain]
+                )
+                events = self.translation.diagnostics.snapshot()["recent_events"]
+                retry = next(e for e in events if e["event"] == "tts_retry_original")
+                self.assertEqual(retry["reason"], reason)
+                completed = events[-1]
+                self.assertEqual(completed["event"], "tts_conversion_completed")
+                self.assertEqual(completed["attempts"], 2)
+                self.assertTrue(completed["translation_succeeded"])
+                self.assertFalse(completed["translated"])
 
     async def test_translation_fallback_calls_original_tts_exactly_once(self):
         async def return_original(text, scope):

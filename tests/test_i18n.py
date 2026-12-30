@@ -55,6 +55,8 @@ class PluginI18nTests(unittest.TestCase):
             "diagnostics_refresh",
             "prompt_reset_saved",
             "preview_cancelled",
+            "preview_plan_again",
+            "cleanup_plan_again",
             "operation_failed",
         }
         self.assertTrue(required.issubset(english["pages"]["control"]))
